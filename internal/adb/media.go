@@ -56,6 +56,7 @@ type MediaStore struct {
 	at      time.Time
 	err     error
 	loading bool
+	gen     int // 换设备时自增，丢弃上一台手机的扫描结果
 }
 
 // NewMediaStore 创建照片索引缓存，默认 10 分钟过期。
@@ -78,12 +79,19 @@ func (m *MediaStore) Photos(ctx context.Context, refresh bool) (items []MediaIte
 		return cached, false, nil
 	}
 	m.loading = true
+	gen := m.gen
 	m.mu.Unlock()
 
 	scanned, err := m.scan(ctx)
 
 	m.mu.Lock()
 	m.loading = false
+	if gen != m.gen {
+		// 扫描期间换了设备，这份结果属于旧手机，直接丢掉
+		cached := m.items
+		m.mu.Unlock()
+		return cached, true, nil
+	}
 	if err == nil {
 		m.items = scanned
 		m.at = time.Now()
@@ -94,6 +102,16 @@ func (m *MediaStore) Photos(ctx context.Context, refresh bool) (items []MediaIte
 	cached := m.items
 	m.mu.Unlock()
 	return cached, true, err
+}
+
+// Reset 清空缓存。切换设备后必须调用，否则会拿到上一台手机的照片列表。
+func (m *MediaStore) Reset() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.gen++
+	m.items = nil
+	m.at = time.Time{}
+	m.err = nil
 }
 
 // Busy 表示正在扫描设备。

@@ -145,6 +145,15 @@ func (a *ADB) OpenRead(ctx context.Context, remote string) (io.ReadCloser, error
 	return a.ExecOut(ctx, "cat "+shq(normalizeRemote(remote)))
 }
 
+// OpenRange 从远端文件的 start 偏移开始读，用于视频拖动进度条时按段取数据。
+// 调用方读够需要的字节数后关掉即可（多余部分由管道背压挡住）。
+func (a *ADB) OpenRange(ctx context.Context, remote string, start int64) (io.ReadCloser, error) {
+	if start <= 0 {
+		return a.OpenRead(ctx, remote)
+	}
+	return a.ExecOut(ctx, fmt.Sprintf("tail -c +%d %s", start+1, shq(normalizeRemote(remote))))
+}
+
 // FileTree 递归扫描目录，返回扁平结构，用于采集文件清单。
 // maxDepth 限制递归深度，limit 限制返回条目数，避免把手机整个存储拉爆。
 func (a *ADB) FileTree(ctx context.Context, root string, maxDepth, limit int) ([]FSEntry, error) {

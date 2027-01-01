@@ -26,6 +26,17 @@
     return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
   };
 
+  // 毫秒 → 0:12 / 1:02:03（视频时长/进度用）
+  const fmtClock = (ms) => {
+    const total = Math.round((Number(ms) || 0) / 1000);
+    if (total <= 0) return '--:--';
+    const h = Math.floor(total / 3600);
+    const m = Math.floor((total % 3600) / 60);
+    const sec = total % 60;
+    const pad = (x) => String(x).padStart(2, '0');
+    return h > 0 ? `${h}:${pad(m)}:${pad(sec)}` : `${m}:${pad(sec)}`;
+  };
+
   const head = (addr) => (addr || '?').replace(/[^0-9A-Za-z\u4e00-\u9fa5]/g, '').slice(0, 2) || '?';
 
   const extOf = (name) => {
@@ -156,7 +167,8 @@
     loaded: {},
     sms: { box: 'all', q: '', offset: 0, total: 0, items: [] },
     calls: { filter: 'all', q: '', offset: 0, total: 0, filtered: 0, items: [], stats: null },
-    photos: { bucket: '', offset: 0, total: 0, allTotal: 0, items: [], selected: new Set(), retry: 0, force: false, info: new Map() },
+    photos: { bucket: '', offset: 0, total: 0, allTotal: 0, items: [], selected: new Set(), retry: 0, force: false, loading: false, info: new Map() },
+    videos: { bucket: '', offset: 0, total: 0, allTotal: 0, items: [], buckets: [], retry: 0, force: false, loading: false, bytes: 0, durationSum: 0, playIndex: -1 },
     files: { path: '/sdcard', entries: [], selected: new Set() },
     apps: { filter: 'third', q: '' },
     logs: {
@@ -257,6 +269,7 @@
     sms: loadSms,
     calls: loadCalls,
     photos: loadPhotos,
+    videos: loadVideos,
     files: loadFiles,
     apps: loadApps,
     logs: loadLogs,
@@ -275,7 +288,12 @@
     if (prev && prev.id === 'view-logs' && name !== 'logs') pauseLogStream(true); // 离开日志页停止拉日志
     if (name === 'logs' && state.loaded.logs && !state.logs.running && state.current) startLogStream(); // 回到日志页继续
     if (name !== 'photos') document.body.classList.remove('has-selbar'); // 离开照片页收掉底部选择栏的偏移
-    if (name === 'photos' && state.loaded.photos) updatePhotoSelected(); // 回到照片页按现有选择恢复
+    if (name === 'photos' && state.loaded.photos) {
+      updatePhotoSelected(); // 回到照片页按现有选择恢复
+      photoAutoFill(); // 之前一屏没填满的话继续补
+    }
+    if (name === 'videos' && state.loaded.videos) videoAutoFill();
+    if (name !== 'videos' && state.videos.playIndex >= 0) closeVideo(); // 离开视频页停掉播放
     if (!state.loaded[name]) {
       state.loaded[name] = true;
       loaders[name]();
@@ -610,7 +628,13 @@
   async function loadPhotos(reset = true) {
     if (!state.current) {
       $('#photoGrid').innerHTML = '<p class="empty">请先连接设备</p>';
+      // 页面刚打开时设备状态可能还没取回来，稍后再试一次
+      setTimeout(() => { if (state.current) loadPhotos(true); }, 900);
       return;
+    }
+    if (!reset) {
+      // 滚动触底会连续触发，正在拉或已经到底就不再发请求
+      if (state.photos.loading || !photoHasMore()) return;
     }
     if (reset) {
       state.photos.offset = 0;
@@ -628,6 +652,9 @@
       params.set('refresh', '1');
       state.photos.force = false;
     }
+    const from = reset ? 0 : state.photos.items.length;
+    state.photos.loading = true;
+    setPhotoMore();
     try {
       const data = await api('/api/media/photos?' + params);
       if (data.scanning) {
@@ -647,10 +674,65 @@
       state.photos.buckets = data.buckets || [];
       renderBucketSelect();
 
-      renderPhotos();
+      if (reset) renderPhotos();
+      else appendPhotos(from);
     } catch (e) {
-      $('#photoGrid').innerHTML = `<p class="empty">读取照片失败：${esc(e.message)}</p>`;
+      if (reset) $('#photoGrid').innerHTML = `<p class="empty">读取照片失败：${esc(e.message)}</p>`;
+      else $('#photoSummary').textContent = `加载更多失败：${e.message}（滚到底部可重试）`;
+    } finally {
+      state.photos.loading = false;
+      setPhotoMore();
+      photoAutoFill();
     }
+  }
+
+  // 还有没有下一页
+  function photoHasMore() {
+    return state.photos.items.length > 0 && state.photos.items.length < state.photos.total;
+  }
+
+  // 底部"加载更多"提示：加载中显示进度文案，加载完隐藏
+  function setPhotoMore() {
+    const box = $('#photoMore');
+    const btn = $('#btnPhotoMore');
+    const busy = state.photos.loading;
+    box.hidden = !(busy || photoHasMore());
+    box.classList.toggle('busy', busy);
+    btn.textContent = busy ? '正在加载更多…' : '加载更多';
+    btn.disabled = busy;
+  }
+
+  // 滚到接近底部（或列表还没填满一屏）时自动拉下一页
+  function photoAutoFill(near = 500) {
+    if (state.photos.loading || !photoHasMore()) return;
+    if (!$('#view-photos').classList.contains('active')) return;
+    const box = $('.views');
+    if (box.scrollHeight - box.scrollTop - box.clientHeight < near) loadPhotos(false);
+  }
+
+  function photoCard(it, i) {
+    const selected = state.photos.selected.has(it.path);
+    return `
+        <div class="photo ${selected ? 'selected' : ''}" data-index="${i}">
+          <img loading="lazy" draggable="false" src="/api/media/thumb?path=${encodeURIComponent(it.path)}&w=320&v=${it.mtime}"
+               alt="${esc(it.name)}" onerror="this.parentElement.classList.add('broken');this.remove()" />
+          <input type="checkbox" class="pick" ${selected ? 'checked' : ''} />
+          <div class="ph-meta">${esc(it.name)} · ${fmtBytes(it.size)}</div>
+        </div>`;
+  }
+
+  // 追加下一页，不重排已渲染的卡片（缩略图不会闪）
+  function appendPhotos(from) {
+    const items = state.photos.items;
+    if (!$('#photoGrid').querySelector('.photo')) {
+      renderPhotos();
+      return;
+    }
+    $('#photoGrid').insertAdjacentHTML(
+      'beforeend',
+      items.slice(from).map((it, k) => photoCard(it, from + k)).join('')
+    );
+    updatePhotoSelected();
   }
 
   function renderBucketSelect() {
@@ -670,19 +752,8 @@
       $('#photoMore').hidden = true;
       return;
     }
-    $('#photoGrid').innerHTML = items
-      .map((it, i) => {
-        const selected = state.photos.selected.has(it.path);
-        return `
-        <div class="photo ${selected ? 'selected' : ''}" data-index="${i}">
-          <img loading="lazy" draggable="false" src="/api/media/thumb?path=${encodeURIComponent(it.path)}&w=320&v=${it.mtime}"
-               alt="${esc(it.name)}" onerror="this.parentElement.classList.add('broken');this.remove()" />
-          <input type="checkbox" class="pick" ${selected ? 'checked' : ''} />
-          <div class="ph-meta">${esc(it.name)} · ${fmtBytes(it.size)}</div>
-        </div>`;
-      })
-      .join('');
-    $('#photoMore').hidden = state.photos.items.length >= state.photos.total;
+    $('#photoGrid').innerHTML = items.map((it, i) => photoCard(it, i)).join('');
+    setPhotoMore();
     updatePhotoSelected();
   }
 
@@ -1042,6 +1113,44 @@
   const lbStage = () => $('#lbStage');
   const lbImg = () => $('#lbImg');
 
+  // 预取过的图片：命中浏览器 HTTP 缓存（原图接口带 max-age），切图基本是瞬时的
+  const lbPrefetched = new Set();
+  // 已经解码过、切回去不用转圈的图
+  const lbLoaded = new Set();
+
+  function lbLoading(on, text) {
+    const box = $('#lbLoading');
+    if (!box) return;
+    box.hidden = !on;
+    if (on) {
+      $('#lbLoadingText').textContent = text || '加载中…';
+      $('#lbError').hidden = true;
+    }
+    const img = lbImg();
+    img.classList.toggle('loading', on);
+    if (on) img.classList.remove('ready');
+  }
+
+  function lbFail(msg) {
+    lbLoading(false);
+    const img = lbImg();
+    img.classList.remove('loading', 'ready');
+    $('#lbErrorText').textContent = msg || '图片加载失败';
+    $('#lbError').hidden = false;
+  }
+
+  function lbPrefetch(idx) {
+    const it = state.photos.items[idx];
+    if (!it) return;
+    const url = '/api/media/raw?path=' + encodeURIComponent(it.path);
+    if (lbPrefetched.has(url)) return;
+    lbPrefetched.add(url);
+    const im = new Image();
+    im.decoding = 'async';
+    im.onload = () => lbLoaded.add(url);
+    im.src = url;
+  }
+
   function openLightbox(idx) {
     LB.index = idx;
     paintLightbox();
@@ -1052,11 +1161,21 @@
   function paintLightbox() {
     const it = state.photos.items[LB.index];
     if (!it) return closeLightbox();
+    const img = lbImg();
     const url = '/api/media/raw?path=' + encodeURIComponent(it.path);
-    lbImg().src = url;
+    // 先更新文字和加载态，点一下立刻有反馈，不用等图片下载完
     $('#lbName').textContent = `${it.name} · ${fmtBytes(it.size)} · ${fmtTime(it.mtime)}（${LB.index + 1}/${state.photos.items.length}）`;
     $('#lbDownload').href = url + '&download=1';
     lbReset(true);
+    const known = lbLoaded.has(url); // 刚看过/预取完的图直接出，不闪转圈
+    if (known) {
+      lbLoading(false);
+      img.classList.add('ready');
+    } else {
+      lbLoading(true, `加载中…（${LB.index + 1}/${state.photos.items.length}）`);
+    }
+    img.dataset.want = url;
+    img.src = url;
     if (isInfoOpen()) loadPhotoInfo();
   }
 
@@ -1064,7 +1183,12 @@
     $('#lightbox').classList.add('hidden');
     $('#lbName').textContent = '';
     lbReset(true);
-    lbImg().src = '';
+    lbLoading(false);
+    $('#lbError').hidden = true;
+    const img = lbImg();
+    img.classList.remove('loading', 'ready');
+    img.dataset.want = '';
+    img.src = '';
   }
 
   /** 把平移量限制在"图片边缘不脱离视口"的范围内：scale=1 时恒为 0 */
@@ -1109,12 +1233,34 @@
   $('#lbZoomOut').onclick = () => lbZoomTo(LB.scale / 1.4, 0, 0, false);
   $('#lbZoomReset').onclick = () => lbReset(false);
 
-  // 图片加载完成后尺寸才可用，重新对齐一次
+  // 图片加载完成后尺寸才可用，重新对齐一次；同时预热左右两张
   lbImg().addEventListener('load', () => {
+    const img = lbImg();
+    // 快速连点切图时，旧图的 load 可能晚到，丢掉过期的
+    if (img.dataset.want && img.getAttribute('src') !== img.dataset.want) return;
     if ($('#lightbox').classList.contains('hidden')) return;
+    lbLoading(false);
+    img.classList.add('ready');
+    lbLoaded.add(img.dataset.want);
     lbClamp();
     lbApply(true);
+    lbPrefetch(LB.index + 1);
+    lbPrefetch(LB.index - 1);
   });
+  lbImg().addEventListener('error', () => {
+    const img = lbImg();
+    if (img.getAttribute('src') !== img.dataset.want) return; // 取消过或已被新图覆盖
+    if ($('#lightbox').classList.contains('hidden')) return;
+    lbFail('图片读不出来（可能已被删除，或设备已断开）');
+  });
+  $('#lbRetry').onclick = () => {
+    const it = state.photos.items[LB.index];
+    if (!it) return;
+    const url = '/api/media/raw?path=' + encodeURIComponent(it.path) + '&t=' + Date.now();
+    lbLoading(true, '重试中…');
+    lbImg().dataset.want = url;
+    lbImg().src = url;
+  };
 
   // 滚轮缩放（锚点跟随光标）
   lbStage().addEventListener('wheel', (e) => {
@@ -1296,6 +1442,211 @@
     if (e.key === '-' || e.key === '_') { lbZoomTo(LB.scale / 1.4, 0, 0, false); e.preventDefault(); return; }
     if (e.key === '0') { lbReset(false); }
   });
+
+  // ---------- 视频 ----------
+  async function loadVideos(reset = true) {
+    if (!state.current) {
+      $('#videoGrid').innerHTML = '<p class="empty">请先连接设备</p>';
+      setTimeout(() => { if (state.current) loadVideos(true); }, 900);
+      return;
+    }
+    if (!reset && (state.videos.loading || !videoHasMore())) return;
+    if (reset) {
+      state.videos.offset = 0;
+      state.videos.items = [];
+      state.videos.retry = 0;
+      state.videos.playIndex = -1;
+      $('#videoGrid').innerHTML = '<p class="empty">正在读取手机视频（查媒体库需要几秒）…</p>';
+    }
+    const params = new URLSearchParams({
+      offset: String(state.videos.offset),
+      limit: '40',
+      bucket: state.videos.bucket,
+    });
+    if (reset && state.videos.force) {
+      params.set('refresh', '1');
+      state.videos.force = false;
+    }
+    const from = reset ? 0 : state.videos.items.length;
+    state.videos.loading = true;
+    setVideoMore();
+    try {
+      const data = await api('/api/media/videos?' + params);
+      if (data.scanning) {
+        $('#videoSummary').textContent = '正在读取手机视频…';
+        if (state.videos.retry++ < 10) setTimeout(() => loadVideos(false), 2000);
+        return;
+      }
+      state.videos.total = data.total;
+      state.videos.allTotal = data.allTotal;
+      state.videos.bytes = data.bytes || 0;
+      state.videos.durationSum = data.durationSum || 0;
+      state.videos.items = reset ? data.items : state.videos.items.concat(data.items);
+      state.videos.offset = state.videos.items.length;
+      const filter = state.videos.bucket ? ` · 当前筛选 ${data.total} 个` : '';
+      $('#videoSummary').textContent =
+        `共 ${data.allTotal} 个视频 · 合计 ${fmtBytes(state.videos.bytes)} · 总时长 ${fmtClock(state.videos.durationSum)}${filter}`;
+      setBadge('badgeVideos', data.allTotal);
+
+      state.videos.buckets = data.buckets || [];
+      renderVideoBucket();
+
+      if (reset) renderVideos();
+      else appendVideos(from);
+    } catch (e) {
+      if (reset) $('#videoGrid').innerHTML = `<p class="empty">读取视频失败：${esc(e.message)}</p>`;
+      else $('#videoSummary').textContent = `加载更多失败：${e.message}（滚到底部可重试）`;
+    } finally {
+      state.videos.loading = false;
+      setVideoMore();
+      videoAutoFill();
+    }
+  }
+
+  function videoHasMore() {
+    return state.videos.items.length > 0 && state.videos.items.length < state.videos.total;
+  }
+
+  function setVideoMore() {
+    const box = $('#videoMore');
+    const btn = $('#btnVideoMore');
+    const busy = state.videos.loading;
+    box.hidden = !(busy || videoHasMore());
+    box.classList.toggle('busy', busy);
+    btn.textContent = busy ? '正在加载更多…' : '加载更多';
+    btn.disabled = busy;
+  }
+
+  function videoAutoFill(near = 500) {
+    if (state.videos.loading || !videoHasMore()) return;
+    if (!$('#view-videos').classList.contains('active')) return;
+    const box = $('.views');
+    if (box.scrollHeight - box.scrollTop - box.clientHeight < near) loadVideos(false);
+  }
+
+  function renderVideoBucket() {
+    const sel = $('#videoBucket');
+    const cur = state.videos.bucket;
+    sel.innerHTML = `<option value="">全部目录（${state.videos.allTotal}）</option>` +
+      state.videos.buckets.map((b) => `<option value="${esc(b.name)}">${esc(b.name)}（${b.count}）</option>`).join('');
+    sel.value = cur;
+  }
+
+  function videoCard(it, i) {
+    const res = it.width && it.height ? ` · ${it.width}×${it.height}` : '';
+    return `
+        <div class="video-card" data-index="${i}" title="${esc(it.path)}">
+          <div class="vc-thumb">
+            <span class="vc-play"></span>
+            <em class="vc-dur">${fmtClock(it.duration)}</em>
+          </div>
+          <div class="vc-body">
+            <b class="vc-name">${esc(it.name)}</b>
+            <span class="vc-meta">${fmtBytes(it.size)}${res} · ${esc(it.bucket)}</span>
+          </div>
+        </div>`;
+  }
+
+  function renderVideos() {
+    const items = state.videos.items;
+    if (!items.length) {
+      $('#videoGrid').innerHTML = '<p class="empty">手机上没有找到视频</p>';
+      setVideoMore();
+      return;
+    }
+    $('#videoGrid').innerHTML = items.map((it, i) => videoCard(it, i)).join('');
+    setVideoMore();
+  }
+
+  function appendVideos(from) {
+    if (!$('#videoGrid').querySelector('.video-card')) {
+      renderVideos();
+      return;
+    }
+    $('#videoGrid').insertAdjacentHTML(
+      'beforeend',
+      state.videos.items.slice(from).map((it, k) => videoCard(it, from + k)).join('')
+    );
+  }
+
+  // 打开播放器：直接从手机流式播放，不等整个文件拉下来
+  function openVideo(i) {
+    const it = state.videos.items[i];
+    if (!it) return;
+    state.videos.playIndex = i;
+    const url = '/api/media/video/stream?path=' + encodeURIComponent(it.path) + '&id=' + (it.id || 0);
+    $('#videoTitle').textContent = it.name;
+    $('#videoInfo').innerHTML = `
+      <div class="video-info">
+        <div><span>时长</span><b>${fmtClock(it.duration)}</b></div>
+        <div><span>大小</span><b>${fmtBytes(it.size)}</b></div>
+        <div><span>分辨率</span><b>${it.width ? it.width + '×' + it.height : '未知'}</b></div>
+        <div><span>拍摄/修改</span><b>${fmtTime(it.mtime)}</b></div>
+        <div><span>目录</span><b>${esc(it.bucket)}</b></div>
+        <div class="wide"><span>路径</span><b class="path" title="${esc(it.path)}">${esc(it.path)}</b></div>
+      </div>`;
+    const v = $('#videoPlayer');
+    $('#videoError').hidden = true;
+    $('#videoLoading').hidden = false;
+    $('#videoLoadingText').textContent = '正在从手机读取…';
+    $('#videoModal').classList.remove('hidden');
+    v.src = url;
+    v.play().catch(() => { /* 自动播放被拦时用户点一下即可 */ });
+  }
+
+  function closeVideo() {
+    const v = $('#videoPlayer');
+    v.pause();
+    v.removeAttribute('src');
+    v.load();
+    $('#videoModal').classList.add('hidden');
+    state.videos.playIndex = -1;
+  }
+
+  async function pullVideos(paths) {
+    if (!state.current) return toast('请先连接设备', 'err');
+    const all = !paths || paths.length === 0;
+    const total = all ? state.videos.total : paths.length;
+    if (!total) return toast('没有可拉取的视频', 'err');
+
+    Modal.open(all ? '拉取全部视频' : '拉取视频');
+    Modal.log(`准备拉取 ${total} 个视频（保持原有目录结构）`);
+    const ctrl = new AbortController();
+    Modal.setController(ctrl);
+    Modal.addButton('停止', 'ghost', () => Modal.hide());
+    let finalDir = '';
+    try {
+      await streamNDJSON(
+        '/api/media/video/pull',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ paths: paths || [], all, bucket: state.videos.bucket }),
+          signal: ctrl.signal,
+        },
+        (ev) => {
+          if (ev.type === 'log') Modal.log(ev.message);
+          else if (ev.type === 'progress') Modal.progress(ev.done, ev.total);
+          else if (ev.type === 'done') {
+            finalDir = ev.result.dir;
+            Modal.progress(ev.result.total, ev.result.total);
+            Modal.result(
+              `<div class="ok">拉取完成：成功 ${ev.result.done} 个${ev.result.failed ? `，失败 ${ev.result.failed} 个` : ''}</div>
+               <span class="path">${esc(ev.result.dir)}</span>`
+            );
+            Modal.addButton('打开目录', 'primary', () => revealDir(finalDir));
+          } else if (ev.type === 'error') Modal.log('错误：' + ev.message);
+        },
+        ctrl.signal
+      );
+      toast('视频拉取完成', 'ok');
+    } catch (e) {
+      if (e.name !== 'AbortError') {
+        Modal.log('已中断或失败：' + e.message);
+        toast('拉取失败：' + e.message, 'err');
+      }
+    }
+  }
 
   // ---------- 文件 ----------
   async function loadFiles(path) {
@@ -1874,6 +2225,52 @@
   };
   $('#btnPhotoPull').onclick = pullPhotos;
   $('#btnPhotoMore').onclick = () => loadPhotos(false);
+
+  // 列表滚到底部自动加载下一页（照片 / 视频各自判断）
+  $('.views').addEventListener('scroll', () => { photoAutoFill(); videoAutoFill(); }, { passive: true });
+
+  $('#btnVideoMore').onclick = () => loadVideos(false);
+  $('#btnVideoPull').onclick = () => pullVideos([]);
+  $('#btnVideoRescan').onclick = () => {
+    state.videos.force = true;
+    state.videos.retry = 0;
+    loadVideos(true);
+  };
+  $('#videoBucket').onchange = (e) => {
+    state.videos.bucket = e.target.value;
+    loadVideos(true);
+  };
+  $('#videoGrid').addEventListener('click', (e) => {
+    const card = e.target.closest('.video-card');
+    if (card) openVideo(Number(card.dataset.index));
+  });
+
+  // 播放器：拉取中/出错都要有反馈
+  const vPlayer = $('#videoPlayer');
+  const videoUrlOf = () => vPlayer.currentSrc || vPlayer.src || '';
+  vPlayer.addEventListener('canplay', () => { $('#videoLoading').hidden = true; });
+  vPlayer.addEventListener('playing', () => { $('#videoLoading').hidden = true; });
+  vPlayer.addEventListener('waiting', () => {
+    $('#videoLoading').hidden = false;
+    $('#videoLoadingText').textContent = '正在缓冲…';
+  });
+  vPlayer.addEventListener('error', () => {
+    $('#videoLoading').hidden = true;
+    $('#videoError').hidden = false;
+    $('#videoErrorText').textContent = '播放不了：文件读不出来，或浏览器不支持这个格式（如 HEVC / MKV），可以拉到电脑再看';
+  });
+  $('#videoClose').onclick = closeVideo;
+  $('#btnVideoCloseFoot').onclick = closeVideo;
+  $('#videoModal').addEventListener('click', (e) => { if (e.target.id === 'videoModal') closeVideo(); });
+  $('#btnVideoPullOne').onclick = () => {
+    const it = state.videos.items[state.videos.playIndex];
+    if (it) pullVideos([it.path]);
+  };
+  $('#btnVideoDownload').onclick = () => {
+    const url = videoUrlOf();
+    if (!url) return;
+    location.href = url + '&download=1';
+  };
 
   $('#btnMkdir').onclick = mkdir;
   $('#btnPullSelected').onclick = pullSelectedFiles;

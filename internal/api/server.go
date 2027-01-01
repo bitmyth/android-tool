@@ -26,6 +26,7 @@ type Config struct {
 type Server struct {
 	adb    *adb.ADB
 	media  *adb.MediaStore
+	videos *adb.VideoStore
 	thumbs *thumb.Cache
 	cfg    Config
 
@@ -55,6 +56,7 @@ func New(a *adb.ADB, cfg Config) *Server {
 	s := &Server{
 		adb:       a,
 		media:     adb.NewMediaStore(a),
+		videos:    adb.NewVideoStore(a),
 		thumbs:    thumb.New(filepath.Join(cfg.DataDir, "cache", "thumbs")),
 		cfg:       cfg,
 		thumbSem:  make(chan struct{}, 4),
@@ -123,6 +125,9 @@ func (s *Server) routes() {
 	m.HandleFunc("POST /api/media/pull", s.handleMediaPull)
 	m.HandleFunc("GET /api/media/info", s.handleMediaInfo)
 	m.HandleFunc("POST /api/media/delete", s.handleMediaDelete)
+	m.HandleFunc("GET /api/media/videos", s.handleVideos)
+	m.HandleFunc("GET /api/media/video/stream", s.handleVideoStream)
+	m.HandleFunc("POST /api/media/video/pull", s.handleVideoPull)
 
 	m.HandleFunc("GET /api/fs/list", s.handleFSList)
 	m.HandleFunc("GET /api/fs/download", s.handleFSDownload)

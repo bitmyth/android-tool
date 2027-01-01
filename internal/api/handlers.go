@@ -124,6 +124,8 @@ func (s *Server) handleSelect(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	s.adb.SetSerial(req.Serial)
+	s.media.Reset()  // 照片列表按设备缓存，换设备必须作废
+	s.videos.Reset() // 视频同理
 	writeJSON(w, map[string]any{"serial": req.Serial})
 }
 
