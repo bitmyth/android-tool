@@ -32,6 +32,9 @@ type Server struct {
 	// thumbSem 限制同时从手机拉取图片解码的并发数，避免拖垮无线链路
 	thumbSem chan struct{}
 
+	// screenSem 保证同一时刻只有一路投屏在截屏
+	screenSem chan struct{}
+
 	mu       sync.Mutex
 	smsBox   string
 	smsCache []adb.Message
@@ -43,12 +46,13 @@ type Server struct {
 // New 创建服务。
 func New(a *adb.ADB, cfg Config) *Server {
 	s := &Server{
-		adb:      a,
-		media:    adb.NewMediaStore(a),
-		thumbs:   thumb.New(filepath.Join(cfg.DataDir, "cache", "thumbs")),
-		cfg:      cfg,
-		thumbSem: make(chan struct{}, 4),
-		mux:      http.NewServeMux(),
+		adb:       a,
+		media:     adb.NewMediaStore(a),
+		thumbs:    thumb.New(filepath.Join(cfg.DataDir, "cache", "thumbs")),
+		cfg:       cfg,
+		thumbSem:  make(chan struct{}, 4),
+		screenSem: make(chan struct{}, 1),
+		mux:       http.NewServeMux(),
 	}
 	s.routes()
 	return s
@@ -68,6 +72,14 @@ func (s *Server) routes() {
 	m.HandleFunc("GET /api/state", s.handleState)
 	m.HandleFunc("GET /api/device/info", s.handleInfo)
 	m.HandleFunc("GET /api/device/screenshot", s.handleScreenshot)
+	m.HandleFunc("GET /api/device/screen/frame", s.handleScreenFrame)
+	m.HandleFunc("GET /api/device/screen/stream", s.handleScreenStream)
+	m.HandleFunc("GET /api/device/screen/meta", s.handleScreenMeta)
+
+	m.HandleFunc("GET /api/logs/buffers", s.handleLogBuffers)
+	m.HandleFunc("GET /api/logs/snapshot", s.handleLogSnapshot)
+	m.HandleFunc("GET /api/logs/stream", s.handleLogStream)
+	m.HandleFunc("POST /api/logs/clear", s.handleLogClear)
 	m.HandleFunc("POST /api/device/select", s.handleSelect)
 	m.HandleFunc("POST /api/device/connect", s.handleConnect)
 	m.HandleFunc("POST /api/device/disconnect", s.handleDisconnect)
@@ -92,6 +104,9 @@ func (s *Server) routes() {
 	m.HandleFunc("POST /api/fs/pull", s.handleFSPull)
 
 	m.HandleFunc("GET /api/apps", s.handleApps)
+	m.HandleFunc("GET /api/apps/detail", s.handleAppDetail)
+	m.HandleFunc("POST /api/apps/launch", s.handleAppLaunch)
+	m.HandleFunc("POST /api/apps/stop", s.handleAppStop)
 	m.HandleFunc("POST /api/apps/install", s.handleInstall)
 	m.HandleFunc("POST /api/apps/uninstall", s.handleUninstall)
 

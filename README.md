@@ -18,7 +18,9 @@
 | 短信 | 读取全部短信（收件箱/已发送/全部），按号码与内容搜索，导出 CSV（Excel 可直接打开，带 BOM）或 JSON |
 | 照片 | 扫描 DCIM、Pictures、Screenshots、Download 下的全部图片，服务端生成并缓存缩略图，按相册筛选、大图预览（自适应窗口，支持滚轮/双指缩放与拖拽移动）、照片详情（尺寸/文件属性 + 完整 EXIF + GPS 拍摄地点与地图跳转）、鼠标拖拽框选、单张或批量删除、批量拉取到电脑（保持原有目录结构） |
 | 文件 | 浏览手机存储、面包屑导航、下载（浏览器直下）、上传/拖拽推送、新建目录、删除、批量拉取到电脑 |
-| 应用 | 第三方/系统/全部应用列表（含版本号与 APK 路径）、导出 APK、卸载、安装本地 APK（实时安装日志） |
+| 应用 | 第三方/系统/全部应用列表、应用详情（版本名/版本号/minSdk/targetSdk/ABI/Split/签名方案/安装来源/UID/安装与更新时间/APK 路径与大小/dataDir/运行状态/权限授予情况）、一键启动或强制停止应用、导出 APK、卸载、安装本地 APK（实时安装日志） |
+| 日志 | 手机底层 logcat：主日志 / 系统 / 崩溃 / 事件 / 通信 / 全部六种缓冲区（内核缓冲需 root，不可用时按钮置灰）、按级别过滤（含调试到仅致命）、按标签过滤、关键词本地过滤、实时流式刷新 + 暂停/继续、自动滚动、点击单行展开长消息、保存为 .log、清空设备缓冲区 |
+| 屏幕 | 实时投屏：把手机画面持续显示在网页里（先截一帧立即出图，再切到 `screenrecord` H.264 + 本机 ffmpeg 转 JPEG 的实时流；本机没有 ffmpeg 时自动降级为 `screencap` 轮询），可选模式/宽度/帧率、实时帧率统计、一键全屏放大、截图保存 |
 | 一键采集 | 把系统信息、全部短信（JSON+CSV）、照片清单、应用清单、文件树、汇总报告一次性归档到本地目录 |
 | 设备 | 多设备切换、无线调试连接（`adb connect`）、断开、发送 Home/Back/Power 等按键 |
 
@@ -55,8 +57,12 @@ go build -o bin/android-tool .
 │   │   ├── sms.go           # content query 解析、短信聚合、CSV 导出
 │   │   ├── media.go         # 相册扫描与索引缓存
 │   │   ├── fs.go            # 目录浏览、文件树、增删
-│   │   └── apps.go          # 应用列表、安装、卸载
+│   │   ├── apps.go          # 应用列表、安装、卸载
+│   │   ├── apps_detail.go   # 应用详情解析、启动、停止
+│   │   └── logcat.go        # logcat 输出解析、实时流扫描、缓冲区枚举
 │   ├── api/                 # HTTP 接口层（server.go 路由 / handlers.go 业务）
+│   │   ├── screen.go        # 实时投屏（MJPEG 推流、screenrecord+ffmpeg 转码、轮询兜底）
+│   │   └── logcat.go        # logcat 实时日志流、快照、缓冲区枚举与清空
 │   └── thumb/               # 纯标准库缩略图生成 + 磁盘缓存
 ├── web/
 │   ├── embed.go             # //go:embed all:static
@@ -91,6 +97,16 @@ go build -o bin/android-tool .
 | GET | `/api/apps` | 应用列表 `?filter=third\|system\|all&q=` |
 | POST | `/api/apps/install` | 安装 APK（multipart `apk`）→ NDJSON 实时日志 |
 | POST | `/api/apps/uninstall` | 卸载 `{package, keepData}` |
+| GET | `/api/apps/detail` | 应用详情 `?package=`（dumpsys package 解析出的分组信息） |
+| POST | `/api/apps/launch` | 启动应用 `{package}`（am start 拉起 LAUNCHER，失败回退 monkey） |
+| POST | `/api/apps/stop` | 强制停止应用 `{package}` |
+| GET | `/api/device/screen/meta` | 投屏能力探测（本机 ffmpeg 路径、是否支持流畅模式、两种模式说明） |
+| GET | `/api/device/screen/stream` | 实时屏幕流 `?mode=auto\|smooth\|quality&w=&q=&fps=`，MJPEG（`multipart/x-mixed-replace`，每帧带 `Content-Length`） |
+| GET | `/api/device/screen/frame` | 单帧 JPEG `?w=&q=&download=1` |
+| GET | `/api/logs/buffers` | 日志缓冲区列表（名称、标签、容量、是否可用） |
+| GET | `/api/logs/snapshot` | 日志快照 `?buffer=main&level=I&tag=&q=&lines=500` |
+| GET | `/api/logs/stream` | 实时日志流 `?buffer=&level=&tag=&q=` → NDJSON，一行一条 |
+| POST | `/api/logs/clear` | 清空设备缓冲区 `{buffer}` |
 | POST | `/api/collect` | 一键采集 `{includePhotos}` → NDJSON 进度流 |
 | POST | `/api/system/reveal` | 在访达/资源管理器中打开导出目录 |
 

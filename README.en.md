@@ -18,7 +18,9 @@ Frontend code (`web/static`) is kept completely separate from the Go code and is
 | SMS | Read every message (inbox / sent / all), search by number or content, export to CSV (Excel-friendly, with BOM) or JSON |
 | Photos | Scan every image under DCIM, Pictures, Screenshots and Download; server-side thumbnail generation with disk cache; filter by album, full-screen preview with zoom and pan, full photo details (dimensions, file attributes, complete EXIF, GPS location with map links), drag-select with the mouse, delete one or many photos, batch pull to the computer (original folder structure preserved) |
 | Files | Browse phone storage with breadcrumbs, download straight through the browser, upload / drag-and-drop push, create folders, delete, batch pull |
-| Apps | Third-party / system / all package lists (with version code and APK path), export APK, uninstall, install a local APK with live `adb install` output |
+| Apps | Third-party / system / all package lists; app details (version name and code, minSdk/targetSdk, ABI, splits, signing scheme, installer, UID, install and update times, APK path and size, dataDir, running state, granted permissions); launch or force-stop an app; export APK, uninstall, install a local APK with live `adb install` output |
+| Logs | Raw device logcat: six buffers (main / system / crash / events / radio / all; the kernel ring buffer needs root and is greyed out when unavailable), level filter (verbose through fatal), tag filter, client-side keyword filter, live streaming with pause/resume, auto-scroll, click a row to expand long messages, save as `.log`, clear a device buffer |
+| Screen | Live mirror of the phone screen (first a `screencap` frame so the page paints immediately, then a realtime `screenrecord` H.264 stream transcoded to JPEG by the local ffmpeg; falls back to `screencap` polling when ffmpeg is unavailable), selectable mode / width / fps, live fps counter, full-window zoom and save-screenshot |
 | Collect | One click archives system info, all SMS (JSON + CSV), photo manifest, app list, file tree and a summary report into a local folder |
 | Devices | Switch between devices, connect over Wi-Fi debugging (`adb connect`), disconnect, send Home/Back/Power key events |
 
@@ -55,8 +57,12 @@ On the phone: Settings → Developer options → enable **USB debugging**, then 
 │   │   ├── sms.go           # content query parser, thread grouping, CSV export
 │   │   ├── media.go         # photo scan and index cache
 │   │   ├── fs.go            # directory listing, file tree, create/remove
-│   │   └── apps.go          # package list, install, uninstall
+│   │   ├── apps.go          # package list, install, uninstall
+│   │   ├── apps_detail.go   # app details, launch, force-stop
+│   │   └── logcat.go        # logcat parsing, live stream scanning, buffer discovery
 │   ├── api/                 # HTTP layer (server.go routes / handlers.go logic)
+│   │   ├── screen.go        # live screen mirror (MJPEG stream, screenrecord+ffmpeg, polling fallback)
+│   │   └── logcat.go        # logcat streaming, snapshot, buffer discovery and clearing
 │   └── thumb/               # stdlib-only thumbnail generator + disk cache
 ├── web/
 │   ├── embed.go             # //go:embed all:static
@@ -91,6 +97,16 @@ On the phone: Settings → Developer options → enable **USB debugging**, then 
 | GET | `/api/apps` | package list `?filter=third\|system\|all&q=` |
 | POST | `/api/apps/install` | install an APK (multipart `apk`) → live NDJSON log |
 | POST | `/api/apps/uninstall` | uninstall `{package, keepData}` |
+| GET | `/api/apps/detail` | app details `?package=` (parsed from `dumpsys package`) |
+| POST | `/api/apps/launch` | launch an app `{package}` (`am start` on its launcher activity, falls back to `monkey`) |
+| POST | `/api/apps/stop` | force-stop an app `{package}` |
+| GET | `/api/device/screen/meta` | mirror capabilities (local ffmpeg path, smooth mode availability, mode descriptions) |
+| GET | `/api/device/screen/stream` | live screen stream `?mode=auto\|smooth\|quality&w=&q=&fps=`, MJPEG (`multipart/x-mixed-replace`, each frame carries `Content-Length`) |
+| GET | `/api/device/screen/frame` | single JPEG frame `?w=&q=&download=1` |
+| GET | `/api/logs/buffers` | log buffers (name, label, size, availability) |
+| GET | `/api/logs/snapshot` | log snapshot `?buffer=main&level=I&tag=&q=&lines=500` |
+| GET | `/api/logs/stream` | live log stream `?buffer=&level=&tag=&q=` → NDJSON, one entry per line |
+| POST | `/api/logs/clear` | clear a device buffer `{buffer}` |
 | POST | `/api/collect` | one-click collection `{includePhotos}` → NDJSON progress stream |
 | POST | `/api/system/reveal` | reveal the export folder in Finder / Explorer |
 

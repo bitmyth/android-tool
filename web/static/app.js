@@ -100,6 +100,7 @@
     let controller = null;
 
     function reset(title) {
+      mask.classList.remove('info-mode');
       $('#modalTitle').textContent = title || '处理中';
       $('#modalLog').textContent = '';
       $('#modalResult').innerHTML = '';
@@ -138,6 +139,11 @@
       reset, hide, log, progress, result, addButton,
       setController(c) { controller = c; },
       open(title) { reset(title); },
+      openInfo(title, html) {
+        reset(title);
+        mask.classList.add('info-mode');
+        $('#modalResult').innerHTML = html;
+      },
     };
   })();
 
@@ -152,6 +158,19 @@
     photos: { bucket: '', offset: 0, total: 0, allTotal: 0, items: [], selected: new Set(), retry: 0, force: false, info: new Map() },
     files: { path: '/sdcard', entries: [], selected: new Set() },
     apps: { filter: 'third', q: '' },
+    logs: {
+      buffer: 'main',
+      level: 'I',
+      tag: '',
+      q: '',
+      running: false,
+      entries: [],
+      max: 3000,
+      buffers: [],
+      ctl: null,
+      shown: 0,
+    },
+    cast: { running: false, frames: 0, t0: 0, timer: null },
   };
 
   // ---------- 设备状态 ----------
@@ -235,11 +254,17 @@
     photos: loadPhotos,
     files: loadFiles,
     apps: loadApps,
+    logs: loadLogs,
+    cast: loadCast,
   };
 
   function switchView(name) {
+    const prev = $('.view.active');
     $$('.nav-item').forEach((b) => b.classList.toggle('active', b.dataset.view === name));
     $$('.view').forEach((v) => v.classList.toggle('active', v.id === 'view-' + name));
+    if (prev && prev.id === 'view-cast' && name !== 'cast') stopCast(true); // 离开投屏页释放连接
+    if (prev && prev.id === 'view-logs' && name !== 'logs') pauseLogStream(true); // 离开日志页停止拉日志
+    if (name === 'logs' && state.loaded.logs && !state.logs.running && state.current) startLogStream(); // 回到日志页继续
     if (!state.loaded[name]) {
       state.loaded[name] = true;
       loaders[name]();
@@ -1324,12 +1349,13 @@
       .map(
         (a) => `
       <tr>
-        <td class="mono">${esc(a.package)}</td>
+        <td class="mono"><span class="app-link" data-detail="${esc(a.package)}">${esc(a.package)}</span></td>
         <td class="muted">${a.versionCode || '—'}</td>
         <td>${a.system ? '<span class="tag">系统</span>' : '<span class="tag in">第三方</span>'}</td>
         <td>
           <div class="row-actions">
-            ${a.apkPath ? `<a class="btn sm ghost" href="/api/fs/download?path=${encodeURIComponent(a.apkPath)}">导出 APK</a>` : ''}
+            <button class="btn sm primary" data-launch="${esc(a.package)}">启动</button>
+            <button class="btn sm ghost" data-detail="${esc(a.package)}">详情</button>
             <button class="btn sm danger" data-uninstall="${esc(a.package)}">卸载</button>
           </div>
         </td>
@@ -1338,7 +1364,87 @@
       .join('');
   }
 
+  // 启动应用
+  async function launchApp(pkg, btn) {
+    if (!state.current) return toast('请先连接设备', 'err');
+    if (btn) btn.disabled = true;
+    try {
+      const res = await postJSON('/api/apps/launch', { package: pkg });
+      toast('已在手机上启动 ' + pkg + (res.component ? ' · ' + res.component : ''), 'ok');
+      return res;
+    } catch (err) {
+      toast('启动失败：' + err.message, 'err');
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  // 强行停止应用
+  async function stopApp(pkg) {
+    try {
+      await postJSON('/api/apps/stop', { package: pkg });
+      toast('已停止 ' + pkg, 'ok');
+    } catch (err) {
+      toast('停止失败：' + err.message, 'err');
+    }
+  }
+
+  // 应用详情弹窗
+  async function showAppDetail(pkg) {
+    if (!state.current) return toast('请先连接设备', 'err');
+    Modal.openInfo('应用详情', '<p class="empty">读取应用信息…</p>');
+    Modal.addButton('关闭', 'ghost', Modal.hide);
+    let d;
+    try {
+      d = await api('/api/apps/detail?package=' + encodeURIComponent(pkg));
+    } catch (err) {
+      $('#modalResult').innerHTML = `<p class="empty">读取失败：${esc(err.message)}</p>`;
+      return;
+    }
+    const kind = d.system ? '系统应用' : '第三方应用';
+    const secs = (d.sections || [])
+      .map(
+        (sec) => `
+      <div class="info-sec">
+        <h4>${esc(sec.title)}</h4>
+        ${sec.rows
+          .map((r) => `<div class="info-row"><div class="info-k">${esc(r.key)}</div><div class="info-v">${esc(r.value)}</div></div>`)
+          .join('')}
+      </div>`
+      )
+      .join('');
+    $('#modalResult').innerHTML = `
+      <div class="app-head"><span class="app-pkg mono">${esc(d.package)}</span><span class="tag ${d.system ? '' : 'in'}">${kind}</span></div>
+      <div class="app-sub">${d.launcher ? '启动界面 ' + esc(d.launcher) : '未找到可启动界面（后台服务型应用）'}</div>
+      ${secs}`;
+
+    Modal.addButton('启动', 'primary', () => launchApp(d.package));
+    Modal.addButton('强制停止', 'ghost', () => stopApp(d.package));
+    if (d.apkPath) {
+      Modal.addButton('导出 APK', 'ghost', () => {
+        location.href = '/api/fs/download?path=' + encodeURIComponent(d.apkPath);
+      });
+    }
+    Modal.addButton('卸载', 'danger', async () => {
+      if (!confirm(`确认从手机卸载 ${d.package}？`)) return;
+      try {
+        await postJSON('/api/apps/uninstall', { package: d.package });
+        toast('已卸载 ' + d.package, 'ok');
+        Modal.hide();
+        loadApps();
+      } catch (err) {
+        toast('卸载失败：' + err.message, 'err');
+      }
+    });
+  }
+
   $('#appBody').addEventListener('click', async (e) => {
+    const launch = e.target.closest('[data-launch]');
+    if (launch) return launchApp(launch.dataset.launch, launch);
+
+    const detail = e.target.closest('[data-detail]');
+    if (detail) return showAppDetail(detail.dataset.detail);
+
     const btn = e.target.closest('[data-uninstall]');
     if (!btn) return;
     const pkg = btn.dataset.uninstall;
@@ -1484,6 +1590,49 @@
     }
   };
 
+  $('#logBuffer').addEventListener('click', (e) => {
+    const b = e.target.closest('.seg');
+    if (!b || b.disabled) return;
+    $$('#logBuffer .seg').forEach((x) => x.classList.toggle('active', x === b));
+    state.logs.buffer = b.dataset.buffer;
+    reloadLogs();
+  });
+  $('#logLevel').onchange = (e) => {
+    state.logs.level = e.target.value;
+    reloadLogs();
+  };
+  $('#logTag').addEventListener('input', debounce((e) => {
+    state.logs.tag = e.target.value.trim();
+    reloadLogs();
+  }, 600));
+  $('#logQuery').addEventListener('input', (e) => {
+    state.logs.q = (e.target.value || '').trim().toLowerCase();
+    applyLogQueryFilter();
+  });
+  $('#btnLogToggle').onclick = toggleLogStream;
+  $('#btnLogReload').onclick = reloadLogs;
+  $('#btnLogSave').onclick = saveLogFile;
+  $('#btnLogClear').onclick = clearDeviceLogs;
+  $('#logView').addEventListener('click', (e) => {
+    const row = e.target.closest('.log-row');
+    if (row) row.classList.toggle('expanded');
+  });
+
+  $('#btnCastStart').onclick = startCast;
+  $('#btnCastStop').onclick = () => stopCast(false);
+  $('#btnCastShot').onclick = castScreenshot;
+  $('#btnCastFull').onclick = toggleCastFull;
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && $('#castStage').classList.contains('full')) {
+      toggleCastFull();
+      e.stopPropagation();
+    }
+  });
+  $('#castMode').onchange = () => {
+    if (state.cast.running) { stopCast(true); startCast(); }
+  };
+  window.addEventListener('pagehide', () => stopCast(true));
+
   $('#btnReloadInfo').onclick = loadOverview;
   $('#btnScreenshot').onclick = takeScreenshot;
 
@@ -1527,6 +1676,423 @@
     installApk(e.target.files[0]);
     e.target.value = '';
   };
+
+  // ---------- 手机日志（logcat） ----------
+  const LOG_LEVEL_NAME = { V: 'V', D: 'D', I: 'I', W: 'W', E: 'E', F: 'F', A: 'A', S: 'S' };
+
+  async function loadLogs() {
+    if (!state.current) {
+      $('#logEmpty').textContent = '请先连接设备';
+      return;
+    }
+    await loadLogBuffers();
+    await reloadLogs();
+  }
+
+  async function loadLogBuffers() {
+    const box = $('#logBuffer');
+    if (state.logs.buffers.length) return;
+    try {
+      const data = await api('/api/logs/buffers');
+      state.logs.buffers = data.buffers || [];
+    } catch (e) {
+      state.logs.buffers = [{ name: 'main', label: '主日志', available: true }];
+    }
+    box.innerHTML = state.logs.buffers
+      .map(
+        (b) => `<button class="seg${b.name === state.logs.buffer ? ' active' : ''}" data-buffer="${b.name}"
+          ${b.available ? '' : 'disabled'} title="${esc(b.hint || '')}${b.available ? '' : '（该缓冲区不可用，内核日志通常需要 root）'}">${esc(b.label)}</button>`
+      )
+      .join('');
+  }
+
+  function logRowHTML(e) {
+    const lv = LOG_LEVEL_NAME[e.level] || 'V';
+    const time = (e.time || '').replace(/^\d\d-\d\d\s+/, '');
+    if (e.raw) {
+      return `<div class="log-row lv-V" data-raw="1"><span class="log-m">${esc(e.raw)}</span></div>`;
+    }
+    return `<div class="log-row lv-${lv}"><span class="log-t">${esc(time)}</span><span class="log-p">${esc(e.pid)}/${esc(e.tid)}</span><span class="log-lv">${lv}</span><span class="log-tag">${esc(e.tag)}</span><span class="log-m">${esc(e.msg)}</span></div>`;
+  }
+
+  function syncLogEmpty() {
+    const c = state.logs;
+    const el = $('#logEmpty');
+    if (c.shown > 0) {
+      el.hidden = true;
+      return;
+    }
+    el.hidden = false;
+    if (c.q) el.textContent = `没有匹配「${c.q}」的日志`;
+    else if (c.running) el.textContent = '正在等待新日志…';
+    else el.textContent = '缓冲区里暂时没有匹配的日志';
+  }
+
+  function logMatchesQuery(e) {
+    const q = state.logs.q;
+    if (!q) return true;
+    return (e.tag + ' ' + e.msg + ' ' + (e.raw || '')).toLowerCase().includes(q);
+  }
+
+  function renderLogStats() {
+    const c = state.logs;
+    const total = c.entries.length;
+    const buf = c.buffers.find((b) => b.name === c.buffer);
+    const size = buf && buf.readable ? ` · 缓冲 ${buf.readable}` : '';
+    const prefix = c.max < total ? `保留 ${total} 行 · ` : '';
+    $('#logStats').textContent = `${prefix}显示 ${c.shown} / 共 ${total} 行${size}`;
+  }
+
+  /** 批量把新行塞进 DOM，超过上限时裁掉最老的，避免长时间跑卡死 */
+  function appendLogRows(list) {
+    const view = $('#logView');
+    const atBottom = view.scrollHeight - view.scrollTop - view.clientHeight < 60;
+    const frag = document.createDocumentFragment();
+    let shownAdd = 0;
+    for (const e of list) {
+      if (!logMatchesQuery(e)) continue;
+      const wrap = document.createElement('div');
+      wrap.innerHTML = logRowHTML(e);
+      frag.appendChild(wrap.firstChild);
+      shownAdd++;
+    }
+    if (shownAdd) {
+      view.appendChild(frag);
+      state.logs.shown += shownAdd;
+    }
+    while (view.childElementCount > state.logs.max) {
+      const first = view.firstChild;
+      if (!first.classList.contains('filtered-out')) state.logs.shown--;
+      view.removeChild(first);
+    }
+    renderLogStats();
+    syncLogEmpty();
+    if (atBottom && $('#logAuto').checked) view.scrollTop = view.scrollHeight;
+  }
+
+  async function reloadLogs() {
+    const c = state.logs;
+    pauseLogStream(true);
+    c.entries = [];
+    c.shown = 0;
+    $('#logView').innerHTML = '';
+    $('#logEmpty').hidden = false;
+    $('#logEmpty').textContent = '正在读取日志…';
+    try {
+      const params = new URLSearchParams({ buffer: c.buffer, level: c.level, lines: '800' });
+      if (c.tag) params.set('tag', c.tag);
+      const data = await api('/api/logs/snapshot?' + params);
+      const lines = data.lines || [];
+      c.entries = lines.slice(-c.max);
+      appendLogRows(c.entries);
+      $('#logEmpty').hidden = c.shown > 0;
+      if (!c.shown) $('#logEmpty').textContent = '缓冲区里暂时没有匹配的日志';
+    } catch (e) {
+      $('#logEmpty').hidden = false;
+      $('#logEmpty').textContent = '读取日志失败：' + e.message;
+    }
+    startLogStream();
+  }
+
+  function logQueryString() {
+    const c = state.logs;
+    const params = new URLSearchParams({ buffer: c.buffer, level: c.level });
+    if (c.tag) params.set('tag', c.tag);
+    return params.toString();
+  }
+
+  async function startLogStream() {
+    const c = state.logs;
+    if (c.running || !state.current) return;
+    stopLogStream();
+    c.running = true;
+    c.ctl = new AbortController();
+    $('#btnLogToggle').textContent = '暂停';
+    let pending = [];
+    let scheduled = false;
+
+    const flush = () => {
+      scheduled = false;
+      if (!pending.length) return;
+      const batch = pending;
+      pending = [];
+      c.entries.push(...batch);
+      if (c.entries.length > c.max) c.entries.splice(0, c.entries.length - c.max);
+      appendLogRows(batch);
+    };
+
+    try {
+      await streamNDJSON('/api/logs/stream?' + logQueryString(), {}, (ev) => {
+        if (ev.type === 'line' && ev.entry) {
+          pending.push(ev.entry);
+          if (!scheduled) {
+            scheduled = true;
+            requestAnimationFrame(flush);
+          }
+        } else if (ev.type === 'error') {
+          toast('日志流中断：' + ev.message, 'err');
+        }
+      }, c.ctl.signal);
+      if (c.running) {
+        c.running = false;
+        $('#btnLogToggle').textContent = '继续';
+      }
+    } catch (e) {
+      if (e.name === 'AbortError') return;
+      c.running = false;
+      $('#btnLogToggle').textContent = '继续';
+      $('#logEmpty').hidden = state.logs.shown > 0;
+      if (!state.logs.shown) $('#logEmpty').textContent = '日志流失败：' + e.message;
+      toast('日志流失败：' + e.message, 'err');
+    }
+  }
+
+  function stopLogStream() {
+    const c = state.logs;
+    if (c.ctl) {
+      c.ctl.abort();
+      c.ctl = null;
+    }
+    c.running = false;
+  }
+
+  function pauseLogStream(silent) {
+    if (!state.logs.running) return;
+    stopLogStream();
+    $('#btnLogToggle').textContent = '继续';
+    if (!silent) toast('已暂停，日志不再刷新');
+  }
+
+  function toggleLogStream() {
+    if (state.logs.running) pauseLogStream(false);
+    else startLogStream();
+  }
+
+  function applyLogQueryFilter() {
+    const q = state.logs.q;
+    const view = $('#logView');
+    let shown = 0;
+    for (const row of view.children) {
+      const text = row.textContent.toLowerCase();
+      const hit = !q || text.includes(q);
+      row.classList.toggle('filtered-out', !hit);
+      if (hit) shown++;
+    }
+    state.logs.shown = shown;
+    renderLogStats();
+    syncLogEmpty();
+  }
+
+  function saveLogFile() {
+    const c = state.logs;
+    if (!c.entries.length) return toast('还没有日志可保存', 'err');
+    const text = c.entries
+      .map((e) => (e.raw ? e.raw : `${e.time} ${e.pid} ${e.tid} ${e.level} ${e.tag}: ${e.msg}`))
+      .join('\n');
+    const d = new Date();
+    const pad = (x) => String(x).padStart(2, '0');
+    const name = `logcat-${c.buffer}-${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}-${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}.log`;
+    const url = URL.createObjectURL(new Blob([text], { type: 'text/plain' }));
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = name;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    toast('已保存 ' + name, 'ok');
+  }
+
+  async function clearDeviceLogs() {
+    if (!state.current) return toast('请先连接设备', 'err');
+    const label = state.logs.buffer;
+    if (!confirm(`确认清空手机上的 ${label} 缓冲区日志？\n清空后原有日志不可恢复。`)) return;
+    try {
+      await postJSON('/api/logs/clear', { buffer: label });
+      state.logs.entries = [];
+      state.logs.shown = 0;
+      $('#logView').innerHTML = '';
+      $('#logEmpty').hidden = false;
+      $('#logEmpty').textContent = '缓冲已清空，等待新日志…';
+      renderLogStats();
+      toast('已清空 ' + label + ' 缓冲区', 'ok');
+    } catch (e) {
+      toast('清空失败：' + e.message, 'err');
+    }
+  }
+
+  // ---------- 实时屏幕（投屏） ----------
+  async function loadCast() {
+    if (!state.current) {
+      $('#castFoot').textContent = '未连接设备';
+      return;
+    }
+    try {
+      const meta = await api('/api/device/screen/meta');
+      const smoothOpt = $('#castMode').querySelector('option[value="smooth"]');
+      if (!meta.smooth) {
+        smoothOpt.disabled = true;
+        smoothOpt.textContent = '流畅（本机未装 ffmpeg，不可用）';
+        if ($('#castMode').value === 'smooth') $('#castMode').value = 'quality';
+      }
+      $('#castFoot').textContent = `流畅模式：${meta.smoothHint}${meta.smooth ? '' : '（不可用）'} · 省资源模式：${meta.quality}`;
+    } catch (e) {
+      $('#castFoot').textContent = '读取投屏能力失败：' + e.message;
+    }
+  }
+
+  function castStreamURL() {
+    const mode = $('#castMode').value;
+    const w = $('#castWidth').value;
+    const fps = $('#castFps').value;
+    return `/api/device/screen/stream?mode=${mode}&w=${w}&q=75&fps=${fps}&t=${Date.now()}`;
+  }
+
+  const CRLFCRLF = [13, 10, 13, 10];
+
+  function indexOfBytes(buf, pat, from = 0) {
+    outer: for (let i = from; i <= buf.length - pat.length; i++) {
+      for (let j = 0; j < pat.length; j++) if (buf[i + j] !== pat[j]) continue outer;
+      return i;
+    }
+    return -1;
+  }
+
+  /**
+   * 按边界从 MJPEG 字节流里切帧。Chrome 的 <img> 对 chunked 的
+   * multipart/x-mixed-replace 不做增量渲染，所以由前端自己解析。
+   */
+  function castFeed(c, chunk, onFrame) {
+    const merged = new Uint8Array(c.buf.length + chunk.length);
+    merged.set(c.buf);
+    merged.set(chunk, c.buf.length);
+    c.buf = merged;
+    for (;;) {
+      const head = indexOfBytes(c.buf, CRLFCRLF);
+      if (head < 0) return;
+      const header = String.fromCharCode.apply(null, c.buf.subarray(0, head));
+      const m = /Content-Length:\s*(\d+)/i.exec(header);
+      const body = head + 4;
+      if (!m) {
+        c.buf = c.buf.subarray(body);
+        continue;
+      }
+      const len = Number(m[1]);
+      if (c.buf.length < body + len) return; // 这一帧还没凑齐
+      const frame = c.buf.slice(body, body + len);
+      c.buf = c.buf.subarray(body + len);
+      onFrame(frame);
+    }
+  }
+
+  async function castDraw(c, frame) {
+    if (c.busy) return; // 解码跟不上时丢帧，保证低延迟
+    c.busy = true;
+    try {
+      const bmp = await createImageBitmap(new Blob([frame], { type: 'image/jpeg' }));
+      const cv = $('#castCanvas');
+      if (cv.width !== bmp.width || cv.height !== bmp.height) {
+        cv.width = bmp.width;
+        cv.height = bmp.height;
+      }
+      cv.getContext('2d').drawImage(bmp, 0, 0);
+      bmp.close();
+      c.frames++;
+      if (!c.painted) {
+        c.painted = true;
+        cv.hidden = false;
+        $('#castPlaceholder').hidden = true;
+      }
+    } catch (_) {
+      /* 单帧解不出来就跳过 */
+    } finally {
+      c.busy = false;
+    }
+  }
+
+  async function startCast() {
+    if (!state.current) return toast('请先连接设备', 'err');
+    const c = state.cast;
+    if (c.running) return;
+    c.running = true;
+    c.frames = 0;
+    c.busy = false;
+    c.painted = false;
+    c.buf = new Uint8Array(0);
+    c.t0 = Date.now();
+    c.ctl = new AbortController();
+
+    $('#castStatus').textContent = '连接中…';
+    $('#btnCastStart').disabled = true;
+    $('#btnCastStop').disabled = false;
+    $('#castCanvas').hidden = true;
+    $('#castPlaceholder').hidden = false;
+    $('#castPlaceholder').textContent = '正在连接手机…';
+
+    c.timer = setInterval(() => {
+      const secs = Math.max(1, Math.round((Date.now() - c.t0) / 1000));
+      $('#castStatus').textContent = `投屏中 · ${c.frames} 帧 · ${(c.frames / secs).toFixed(1)} fps · ${secs}s`;
+    }, 1000);
+
+    try {
+      const res = await fetch(castStreamURL(), { signal: c.ctl.signal, cache: 'no-store' });
+      if (!res.ok) {
+        let msg = res.statusText;
+        try { msg = (JSON.parse(await res.text()).error) || msg; } catch (_) {}
+        throw new Error(msg);
+      }
+      const reader = res.body.getReader();
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        castFeed(c, value, (frame) => castDraw(c, frame));
+      }
+      if (c.running) stopCast(true), castNotice('连接已结束，可重新点「开始投屏」');
+    } catch (e) {
+      if (!c.running || e.name === 'AbortError') return;
+      stopCast(true);
+      castNotice('投屏失败：' + e.message + '（确认手机已授权 USB 调试，且没有其他投屏占用）');
+      toast('投屏失败：' + e.message, 'err');
+    }
+  }
+
+  function castNotice(text) {
+    $('#castCanvas').hidden = true;
+    $('#castPlaceholder').hidden = false;
+    $('#castPlaceholder').textContent = text;
+  }
+
+  function stopCast(silent) {
+    const c = state.cast;
+    if (!c.running) return;
+    c.running = false;
+    clearInterval(c.timer);
+    c.timer = null;
+    if (c.ctl) { c.ctl.abort(); c.ctl = null; } // 断开推流，服务端随请求结束停止采屏
+    c.buf = new Uint8Array(0);
+    $('#castStatus').textContent = '未开始';
+    $('#btnCastStart').disabled = false;
+    $('#btnCastStop').disabled = true;
+    castNotice('已停止投屏');
+    if (!silent) toast('已停止投屏');
+  }
+
+  function toggleCastFull() {
+    const stage = $('#castStage');
+    const on = stage.classList.toggle('full');
+    document.body.classList.toggle('cast-full', on);
+    $('#btnCastFull').textContent = on ? '退出全屏' : '全屏';
+  }
+
+  function castScreenshot() {
+    if (!state.current) return toast('请先连接设备', 'err');
+    const a = document.createElement('a');
+    a.href = '/api/device/screenshot?download=1&t=' + Date.now();
+    a.download = '';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+  }
 
   // ---------- 启动 ----------
   (async function init() {

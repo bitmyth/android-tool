@@ -67,13 +67,7 @@ func (a *ADB) ListApps(ctx context.Context, filter string) ([]App, error) {
 		if pkg == "" {
 			continue
 		}
-		isSystem := false
-		for _, prefix := range []string{"/system", "/product", "/vendor", "/apex", "/odm", "/system_ext", "/privi-app"} {
-			if strings.HasPrefix(apkPath, prefix) {
-				isSystem = true
-				break
-			}
-		}
+		isSystem := isSystemAPKPath(apkPath)
 		list = append(list, App{Package: pkg, APKPath: apkPath, System: isSystem, VersionCode: versionCode})
 	}
 	return list, nil
