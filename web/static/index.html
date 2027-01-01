@@ -235,15 +235,23 @@
   </div>
 </div>
 
-<!-- 大图预览 -->
+<!-- 大图预览（自适应窗口 + 缩放/拖拽） -->
 <div class="lightbox hidden" id="lightbox">
-  <button class="lb-close" id="lbClose">✕</button>
-  <button class="lb-nav prev" id="lbPrev">‹</button>
-  <img id="lbImg" alt="" />
-  <button class="lb-nav next" id="lbNext">›</button>
+  <button class="lb-close" id="lbClose" title="关闭（Esc）">✕</button>
+  <button class="lb-nav prev" id="lbPrev" title="上一张（←）">‹</button>
+  <div class="lb-stage" id="lbStage">
+    <img id="lbImg" alt="" draggable="false" />
+  </div>
+  <button class="lb-nav next" id="lbNext" title="下一张（→）">›</button>
   <div class="lb-bar">
     <span id="lbName"></span>
     <span class="spacer"></span>
+    <span class="lb-hint">滚轮缩放 · 拖拽移动 · 双击放大/复位</span>
+    <div class="lb-zoom">
+      <button id="lbZoomOut" title="缩小（-）">−</button>
+      <button id="lbZoomReset" title="适应窗口（0）">100%</button>
+      <button id="lbZoomIn" title="放大（+）">+</button>
+    </div>
     <a class="btn ghost sm" id="lbDownload" href="#">下载</a>
   </div>
 </div>

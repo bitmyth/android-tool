@@ -586,30 +586,188 @@
     }
   }
 
-  // ---------- 大图预览 ----------
-  let lbIndex = 0;
+  // ---------- 大图预览：自适应窗口 + 缩放 + 拖拽 ----------
+  // 图片本身按"适应窗口"等比显示（永不超过窗口），缩放通过 transform 完成，
+  // 放大后超出的部分由视口裁剪，可按住拖拽查看。scale=1 表示 100% 适应尺寸。
+  const LB = { index: 0, scale: 1, tx: 0, ty: 0, min: 1, max: 8 };
+
+  const lbStage = () => $('#lbStage');
+  const lbImg = () => $('#lbImg');
+
   function openLightbox(idx) {
-    lbIndex = idx;
+    LB.index = idx;
     paintLightbox();
     $('#lightbox').classList.remove('hidden');
+    lbReset(true);
   }
+
   function paintLightbox() {
-    const it = state.photos.items[lbIndex];
+    const it = state.photos.items[LB.index];
     if (!it) return closeLightbox();
     const url = '/api/media/raw?path=' + encodeURIComponent(it.path);
-    $('#lbImg').src = url;
-    $('#lbName').textContent = `${it.name} · ${fmtBytes(it.size)} · ${fmtTime(it.mtime)}（${lbIndex + 1}/${state.photos.items.length}）`;
+    lbImg().src = url;
+    $('#lbName').textContent = `${it.name} · ${fmtBytes(it.size)} · ${fmtTime(it.mtime)}（${LB.index + 1}/${state.photos.items.length}）`;
     $('#lbDownload').href = url + '&download=1';
+    lbReset(true);
   }
-  function closeLightbox() { $('#lightbox').classList.add('hidden'); $('#lbImg').src = ''; }
+
+  function closeLightbox() {
+    $('#lightbox').classList.add('hidden');
+    $('#lbName').textContent = '';
+    lbReset(true);
+    lbImg().src = '';
+  }
+
+  /** 把平移量限制在"图片边缘不脱离视口"的范围内：scale=1 时恒为 0 */
+  function lbClamp() {
+    const st = lbStage(), img = lbImg();
+    if (!st || !img || !img.clientWidth || !img.clientHeight) return;
+    const mx = Math.max(0, (img.clientWidth * LB.scale - st.clientWidth) / 2);
+    const my = Math.max(0, (img.clientHeight * LB.scale - st.clientHeight) / 2);
+    LB.tx = Math.min(mx, Math.max(-mx, LB.tx));
+    LB.ty = Math.min(my, Math.max(-my, LB.ty));
+  }
+
+  function lbApply(instant) {
+    const img = lbImg();
+    img.style.transition = instant ? 'none' : '';
+    img.style.transform = `translate(${LB.tx.toFixed(2)}px, ${LB.ty.toFixed(2)}px) scale(${LB.scale})`;
+    $('#lbZoomReset').textContent = Math.round(LB.scale * 100) + '%';
+  }
+
+  /** 以 (cx, cy)（相对视口中心的像素偏移）为锚点缩放到 next */
+  function lbZoomTo(next, cx = 0, cy = 0, instant = true) {
+    next = Math.min(LB.max, Math.max(LB.min, next));
+    if (Math.abs(next - LB.scale) < 1e-4) return;
+    const k = next / LB.scale;
+    LB.tx = cx - (cx - LB.tx) * k;
+    LB.ty = cy - (cy - LB.ty) * k;
+    LB.scale = next;
+    if (next <= LB.min + 1e-4) { LB.tx = 0; LB.ty = 0; }
+    lbClamp();
+    lbApply(instant);
+  }
+
+  function lbReset(instant = true) {
+    LB.scale = 1; LB.tx = 0; LB.ty = 0;
+    lbApply(instant);
+  }
+
   $('#lbClose').onclick = closeLightbox;
-  $('#lbPrev').onclick = () => { if (lbIndex > 0) { lbIndex--; paintLightbox(); } };
-  $('#lbNext').onclick = () => { if (lbIndex < state.photos.items.length - 1) { lbIndex++; paintLightbox(); } };
+  $('#lbPrev').onclick = () => { if (LB.index > 0) { LB.index--; paintLightbox(); } };
+  $('#lbNext').onclick = () => { if (LB.index < state.photos.items.length - 1) { LB.index++; paintLightbox(); } };
+  $('#lbZoomIn').onclick = () => lbZoomTo(LB.scale * 1.4, 0, 0, false);
+  $('#lbZoomOut').onclick = () => lbZoomTo(LB.scale / 1.4, 0, 0, false);
+  $('#lbZoomReset').onclick = () => lbReset(false);
+
+  // 图片加载完成后尺寸才可用，重新对齐一次
+  lbImg().addEventListener('load', () => {
+    if ($('#lightbox').classList.contains('hidden')) return;
+    lbClamp();
+    lbApply(true);
+  });
+
+  // 滚轮缩放（锚点跟随光标）
+  lbStage().addEventListener('wheel', (e) => {
+    if ($('#lightbox').classList.contains('hidden')) return;
+    e.preventDefault();
+    const st = lbStage();
+    const unit = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? st.clientHeight : 1;
+    const factor = Math.exp(-e.deltaY * unit * 0.0016);
+    const r = st.getBoundingClientRect();
+    lbZoomTo(LB.scale * factor, e.clientX - r.left - r.width / 2, e.clientY - r.top - r.height / 2, true);
+  }, { passive: false });
+
+  // 拖拽移动 + 双指捏合缩放（Pointer Events，兼容鼠标/触控）
+  const lbPointers = new Map();
+  let lbDrag = null;
+  let lbPinch = null;
+
+  function lbPinchInfo() {
+    const pts = Array.from(lbPointers.values());
+    const st = lbStage();
+    const r = st.getBoundingClientRect();
+    const a = pts[0], b = pts[1];
+    return {
+      dist: Math.hypot(a.x - b.x, a.y - b.y),
+      cx: (a.x + b.x) / 2 - r.left - r.width / 2,
+      cy: (a.y + b.y) / 2 - r.top - r.height / 2,
+    };
+  }
+
+  lbStage().addEventListener('pointerdown', (e) => {
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+    try { lbStage().setPointerCapture(e.pointerId); } catch (_) { /* 某些环境不支持指针捕获 */ }
+    lbPointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    if (lbPointers.size === 1) {
+      lbDrag = { x: e.clientX, y: e.clientY, tx: LB.tx, ty: LB.ty };
+      lbStage().classList.add('dragging');
+    } else if (lbPointers.size === 2) {
+      lbDrag = null;
+      lbPinch = lbPinchInfo();
+    }
+  });
+
+  lbStage().addEventListener('pointermove', (e) => {
+    const p = lbPointers.get(e.pointerId);
+    if (!p) return;
+    p.x = e.clientX;
+    p.y = e.clientY;
+    if (lbPointers.size >= 2) {
+      const info = lbPinchInfo();
+      if (lbPinch && lbPinch.dist > 0 && info.dist > 0) {
+        lbZoomTo(LB.scale * (info.dist / lbPinch.dist), info.cx, info.cy, true);
+      }
+      lbPinch = info;
+      return;
+    }
+    if (!lbDrag) return;
+    LB.tx = lbDrag.tx + (e.clientX - lbDrag.x);
+    LB.ty = lbDrag.ty + (e.clientY - lbDrag.y);
+    lbClamp();
+    lbApply(true);
+  });
+
+  function lbPointerEnd(e) {
+    if (!lbPointers.has(e.pointerId)) return;
+    lbPointers.delete(e.pointerId);
+    if (lbPointers.size < 2) lbPinch = null;
+    if (lbPointers.size === 1) {
+      const p = Array.from(lbPointers.values())[0];
+      lbDrag = { x: p.x, y: p.y, tx: LB.tx, ty: LB.ty };
+    } else if (lbPointers.size === 0) {
+      lbDrag = null;
+      lbStage().classList.remove('dragging');
+    }
+  }
+  lbStage().addEventListener('pointerup', lbPointerEnd);
+  lbStage().addEventListener('pointercancel', lbPointerEnd);
+
+  // 双击：在 100% 与 250% 之间切换
+  lbStage().addEventListener('dblclick', (e) => {
+    e.preventDefault();
+    if (LB.scale > 1.01) {
+      lbReset(false);
+    } else {
+      const r = lbStage().getBoundingClientRect();
+      lbZoomTo(2.5, e.clientX - r.left - r.width / 2, e.clientY - r.top - r.height / 2, false);
+    }
+  });
+
+  window.addEventListener('resize', () => {
+    if ($('#lightbox').classList.contains('hidden')) return;
+    lbClamp();
+    lbApply(true);
+  });
+
   document.addEventListener('keydown', (e) => {
     if ($('#lightbox').classList.contains('hidden')) return;
-    if (e.key === 'Escape') closeLightbox();
-    if (e.key === 'ArrowLeft') $('#lbPrev').click();
-    if (e.key === 'ArrowRight') $('#lbNext').click();
+    if (e.key === 'Escape') { closeLightbox(); return; }
+    if (e.key === 'ArrowLeft') { $('#lbPrev').click(); return; }
+    if (e.key === 'ArrowRight') { $('#lbNext').click(); return; }
+    if (e.key === '+' || e.key === '=') { lbZoomTo(LB.scale * 1.4, 0, 0, false); e.preventDefault(); return; }
+    if (e.key === '-' || e.key === '_') { lbZoomTo(LB.scale / 1.4, 0, 0, false); e.preventDefault(); return; }
+    if (e.key === '0') { lbReset(false); }
   });
 
   // ---------- 文件 ----------
