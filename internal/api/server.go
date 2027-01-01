@@ -1,0 +1,217 @@
+// Package api 提供 HTTP 接口，前端由 web 包内嵌的静态资源提供。
+package api
+
+import (
+	"encoding/json"
+	"errors"
+	"log"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	"androidtool/internal/adb"
+	"androidtool/internal/thumb"
+)
+
+// Config 是服务配置。
+type Config struct {
+	DataDir string
+	Version string
+}
+
+// Server 持有所有依赖并暴露 HTTP 路由。
+type Server struct {
+	adb    *adb.ADB
+	media  *adb.MediaStore
+	thumbs *thumb.Cache
+	cfg    Config
+
+	// thumbSem 限制同时从手机拉取图片解码的并发数，避免拖垮无线链路
+	thumbSem chan struct{}
+
+	mu       sync.Mutex
+	smsBox   string
+	smsCache []adb.Message
+	smsAt    time.Time
+
+	mux *http.ServeMux
+}
+
+// New 创建服务。
+func New(a *adb.ADB, cfg Config) *Server {
+	s := &Server{
+		adb:      a,
+		media:    adb.NewMediaStore(a),
+		thumbs:   thumb.New(filepath.Join(cfg.DataDir, "cache", "thumbs")),
+		cfg:      cfg,
+		thumbSem: make(chan struct{}, 4),
+		mux:      http.NewServeMux(),
+	}
+	s.routes()
+	return s
+}
+
+// Handler 返回带日志与恢复中间件的 handler，静态资源由 static 提供。
+func (s *Server) Handler(static http.Handler) http.Handler {
+	root := http.NewServeMux()
+	root.Handle("/api/", s.mux)
+	root.Handle("/", static)
+	return recoverMW(logMW(root))
+}
+
+func (s *Server) routes() {
+	m := s.mux
+
+	m.HandleFunc("GET /api/state", s.handleState)
+	m.HandleFunc("GET /api/device/info", s.handleInfo)
+	m.HandleFunc("GET /api/device/screenshot", s.handleScreenshot)
+	m.HandleFunc("POST /api/device/select", s.handleSelect)
+	m.HandleFunc("POST /api/device/connect", s.handleConnect)
+	m.HandleFunc("POST /api/device/disconnect", s.handleDisconnect)
+	m.HandleFunc("POST /api/device/key", s.handleKey)
+
+	m.HandleFunc("GET /api/sms/list", s.handleSMSList)
+	m.HandleFunc("GET /api/sms/threads", s.handleSMSThreads)
+	m.HandleFunc("GET /api/sms/export", s.handleSMSExport)
+
+	m.HandleFunc("GET /api/media/photos", s.handlePhotos)
+	m.HandleFunc("GET /api/media/thumb", s.handleThumb)
+	m.HandleFunc("GET /api/media/raw", s.handleRawMedia)
+	m.HandleFunc("POST /api/media/pull", s.handleMediaPull)
+
+	m.HandleFunc("GET /api/fs/list", s.handleFSList)
+	m.HandleFunc("GET /api/fs/download", s.handleFSDownload)
+	m.HandleFunc("POST /api/fs/upload", s.handleFSUpload)
+	m.HandleFunc("POST /api/fs/mkdir", s.handleFSMkdir)
+	m.HandleFunc("POST /api/fs/remove", s.handleFSRemove)
+	m.HandleFunc("POST /api/fs/pull", s.handleFSPull)
+
+	m.HandleFunc("GET /api/apps", s.handleApps)
+	m.HandleFunc("POST /api/apps/install", s.handleInstall)
+	m.HandleFunc("POST /api/apps/uninstall", s.handleUninstall)
+
+	m.HandleFunc("POST /api/collect", s.handleCollect)
+	m.HandleFunc("POST /api/system/reveal", s.handleReveal)
+}
+
+// ---- 中间件 ----
+
+func logMW(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		start := time.Now()
+		next.ServeHTTP(w, r)
+		if strings.HasPrefix(r.URL.Path, "/api/") {
+			log.Printf("%s %s (%s)", r.Method, r.URL.Path, time.Since(start).Round(time.Millisecond))
+		}
+	})
+}
+
+func recoverMW(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer func() {
+			if v := recover(); v != nil {
+				log.Printf("panic: %v", v)
+				writeErr(w, http.StatusInternalServerError, "服务内部错误")
+			}
+		}()
+		next.ServeHTTP(w, r)
+	})
+}
+
+// ---- 响应辅助 ----
+
+func writeJSON(w http.ResponseWriter, v any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	enc := json.NewEncoder(w)
+	enc.SetEscapeHTML(false)
+	_ = enc.Encode(v)
+}
+
+func writeErr(w http.ResponseWriter, code int, msg string) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(code)
+	_ = json.NewEncoder(w).Encode(map[string]any{"error": msg})
+}
+
+func readJSON(r *http.Request, v any) error {
+	defer r.Body.Close()
+	return json.NewDecoder(r.Body).Decode(v)
+}
+
+// streamer 用于向前端推送 NDJSON 进度流。
+type streamer struct {
+	w  http.ResponseWriter
+	fl http.Flusher
+}
+
+func newStreamer(w http.ResponseWriter) *streamer {
+	w.Header().Set("Content-Type", "application/x-ndjson; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Accel-Buffering", "no")
+	fl, _ := w.(http.Flusher)
+	return &streamer{w: w, fl: fl}
+}
+
+func (s *streamer) send(v any) {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return
+	}
+	s.w.Write(append(b, '\n'))
+	if s.fl != nil {
+		s.fl.Flush()
+	}
+}
+
+func (s *streamer) log(msg string) {
+	s.send(map[string]any{"type": "log", "message": msg})
+}
+
+func (s *streamer) progress(done, total int, msg string) {
+	s.send(map[string]any{"type": "progress", "done": done, "total": total, "message": msg})
+}
+
+func (s *streamer) fail(err error) {
+	s.send(map[string]any{"type": "error", "message": err.Error()})
+}
+
+func (s *streamer) done(v any) {
+	s.send(map[string]any{"type": "done", "result": v})
+}
+
+// dataPath 把用户传入的路径解析到 data 目录内，防止越界；绝对路径（如导出目录）直接校验。
+func (s *Server) dataPath(rel string) (string, error) {
+	if strings.TrimSpace(rel) == "" {
+		return "", errors.New("路径为空")
+	}
+	var p string
+	if filepath.IsAbs(rel) {
+		p = filepath.Clean(rel)
+	} else {
+		p = filepath.Join(s.cfg.DataDir, filepath.Clean("/"+rel))
+	}
+	absData, err := filepath.Abs(s.cfg.DataDir)
+	if err != nil {
+		return "", err
+	}
+	absP, err := filepath.Abs(p)
+	if err != nil {
+		return "", err
+	}
+	if absP != absData && !strings.HasPrefix(absP, absData+string(os.PathSeparator)) {
+		return "", errors.New("路径越界")
+	}
+	return absP, nil
+}
+
+func (s *Server) ensureData(sub string) (string, error) {
+	p, err := s.dataPath(sub)
+	if err != nil {
+		return "", err
+	}
+	return p, os.MkdirAll(p, 0o755)
+}

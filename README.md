@@ -1,0 +1,110 @@
+# Android 工具箱
+
+一个用 Go + 原生前端写的本地小工具：通过 `adb` 把 Android 手机里的东西**采集、浏览、拉取、推送、安装**，全部在浏览器里完成。
+
+前端代码（`web/static`）与 Go 代码完全分离，通过 Go 1.16+ 的 `embed` 在编译时打进二进制，最终产物是**单文件、零依赖**（只需系统里有 `adb`）。
+
+## 功能
+
+| 模块 | 能力 |
+| --- | --- |
+| 概览 | 设备型号、Android 版本、全部系统属性、电池（电量/温度/电压/充电状态）、存储占用、内存、屏幕分辨率与密度、运行时长、CPU 核心；一键截屏抓取手机当前画面 |
+| 短信 | 读取全部短信（收件箱/已发送/全部），按号码与内容搜索，导出 CSV（Excel 可直接打开，带 BOM）或 JSON |
+| 照片 | 扫描 DCIM、Pictures、Screenshots、Download 下的全部图片，服务端生成并缓存缩略图，按相册筛选、大图预览、批量拉取到电脑（保持原有目录结构） |
+| 文件 | 浏览手机存储、面包屑导航、下载（浏览器直下）、上传/拖拽推送、新建目录、删除、批量拉取到电脑 |
+| 应用 | 第三方/系统/全部应用列表（含版本号与 APK 路径）、导出 APK、卸载、安装本地 APK（实时安装日志） |
+| 一键采集 | 把系统信息、全部短信（JSON+CSV）、照片清单、应用清单、文件树、汇总报告一次性归档到本地目录 |
+| 设备 | 多设备切换、无线调试连接（`adb connect`）、断开、发送 Home/Back/Power 等按键 |
+
+## 快速开始
+
+```bash
+# 依赖：Go 1.22+、Android platform-tools（adb）
+go build -o bin/android-tool .
+./bin/android-tool
+```
+
+默认监听 `127.0.0.1:8765` 并自动打开浏览器；数据目录 `./data`（缓存、导出、拉取的文件都在这里）。
+
+常用参数：
+
+```bash
+./bin/android-tool -addr 127.0.0.1:8765   # 监听地址（默认只监听本机，注意安全）
+./bin/android-tool -adb /path/to/adb      # 指定 adb 路径
+./bin/android-tool -data ./data           # 数据目录
+./bin/android-tool -open=false            # 不自动开浏览器
+```
+
+手机侧准备：设置 → 开发者选项 → 打开 **USB 调试**，连接后在手机弹窗里点「允许」。无线调试可以先用数据线执行 `adb tcpip 5555`，再在页面右上角「无线连接」填 `手机IP:5555`。
+
+## 目录结构
+
+```
+.
+├── main.go                  # 启动入口：参数、数据目录、优雅退出
+├── internal/
+│   ├── adb/
+│   │   ├── client.go        # adb 命令封装、设备发现、push/pull、限流
+│   │   ├── info.go          # 系统属性 / 电池 / 存储 / 内存 / 截屏
+│   │   ├── sms.go           # content query 解析、短信聚合、CSV 导出
+│   │   ├── media.go         # 相册扫描与索引缓存
+│   │   ├── fs.go            # 目录浏览、文件树、增删
+│   │   └── apps.go          # 应用列表、安装、卸载
+│   ├── api/                 # HTTP 接口层（server.go 路由 / handlers.go 业务）
+│   └── thumb/               # 纯标准库缩略图生成 + 磁盘缓存
+├── web/
+│   ├── embed.go             # //go:embed all:static
+│   └── static/              # 前端：index.html + style.css + app.js（零构建）
+└── data/                    # 运行时生成：cache/ export/ pulls/ tmp/
+```
+
+## 接口一览
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| GET | `/api/state` | adb 状态、设备列表、当前设备、数据目录 |
+| POST | `/api/device/select` | 选择设备 `{serial}` |
+| POST | `/api/device/connect` `/disconnect` | 无线调试连接/断开 `{address}` |
+| POST | `/api/device/key` | 发送按键 `{key: HOME\|BACK\|POWER...}` |
+| GET | `/api/device/info` | 系统信息 |
+| GET | `/api/device/screenshot` | 截屏（PNG） |
+| GET | `/api/sms/list` | 短信分页 `?box=all\|inbox\|sent&q=&offset=&limit=` |
+| GET | `/api/sms/threads` | 按号码聚合的会话 |
+| GET | `/api/sms/export` | 导出 `?format=csv\|json` |
+| GET | `/api/media/photos` | 照片列表 `?bucket=&offset=&limit=&refresh=1` |
+| GET | `/api/media/thumb` | 缩略图 `?path=&w=&v=`（服务端缓存） |
+| GET | `/api/media/raw` | 原图 `?path=&download=1` |
+| POST | `/api/media/pull` | 批量拉取 `{paths[]\|all,bucket,dest}` → NDJSON 进度流 |
+| GET | `/api/fs/list` | 目录内容 `?path=/sdcard` |
+| GET | `/api/fs/download` | 下载文件 `?path=` |
+| POST | `/api/fs/upload` | 上传推送（multipart：`path` + `files`） |
+| POST | `/api/fs/mkdir` `/remove` `/pull` | 建目录 / 删除 / 拉取到电脑 |
+| GET | `/api/apps` | 应用列表 `?filter=third\|system\|all&q=` |
+| POST | `/api/apps/install` | 安装 APK（multipart `apk`）→ NDJSON 实时日志 |
+| POST | `/api/apps/uninstall` | 卸载 `{package, keepData}` |
+| POST | `/api/collect` | 一键采集 `{includePhotos}` → NDJSON 进度流 |
+| POST | `/api/system/reveal` | 在访达/资源管理器中打开导出目录 |
+
+长耗时操作（拉取、安装、采集）用 **NDJSON 流式响应**推进度，前端逐行读取；关掉弹窗即 `fetch` 中断，服务端收到 context 取消会立即终止对应的 `adb` 进程。
+
+## 关于短信权限
+
+这里走的是 `adb shell content query --uri content://sms`（读系统短信数据库的 ContentProvider）：
+
+- 大多数可调试的设备/ROM（含 MIUI、ColorOS 等）直接可读，本项目已在 Xiaomi 14 / Android 16 上实测读到全部 1600+ 条短信；
+- 少数系统会返回 `SecurityException: Permission Denial ... requires android.permission.READ_SMS`，此时需要 `adb root` 或改用有权限的辅助 App；
+- 页面会把这个错误原样显示出来，不会静默失败。
+
+## 常见问题
+
+**页面提示「未检测到设备」**：先 `adb devices` 确认状态是 `device`；`unauthorized` 说明手机上还没点「允许」；`offline` 试试重新插拔或 `adb kill-server`。
+
+**插上手机但列表里是两台**：无线调试与 USB 同时连着一台手机时会这样（序列号形如 `xxx (2)._adb-tls-connect._tcp`），在左上角下拉里选任意一条即可。
+
+**缩略图加载慢**：缩略图是把原图拉到本地再缩放，无线调试（几十 MB/s 以下）会比 USB 慢很多；生成过的缩略图会缓存到 `data/cache/thumbs`，第二次打开是毫秒级。
+
+**占用空间**：`data/` 里 `pulls/`、`export/`、`cache/thumbs/` 会随使用增长，可直接删除，程序会自动重建。
+
+## 安全提示
+
+默认只监听 `127.0.0.1`，因为这套接口等同于「对手机的完全控制权」。除非你清楚风险，否则不要改成 `0.0.0.0` 暴露到局域网。

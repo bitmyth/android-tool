@@ -1,0 +1,1059 @@
+/* Android 工具箱前端逻辑：纯原生 JS，无构建步骤 */
+(() => {
+  'use strict';
+
+  // ---------- 基础工具 ----------
+  const $ = (sel, root = document) => root.querySelector(sel);
+  const $$ = (sel, root = document) => Array.from(root.querySelectorAll(sel));
+
+  const esc = (s) =>
+    String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+
+  const fmtBytes = (n) => {
+    n = Number(n) || 0;
+    if (n < 1024) return n + ' B';
+    const units = ['KB', 'MB', 'GB', 'TB'];
+    let i = -1;
+    do { n /= 1024; i++; } while (n >= 1024 && i < units.length - 1);
+    return n.toFixed(n >= 10 ? 1 : 2) + ' ' + units[i];
+  };
+
+  const fmtTime = (ts, ms) => {
+    if (!ts) return '—';
+    const d = new Date(ms ? ts : ts * 1000);
+    if (Number.isNaN(d.getTime())) return '—';
+    const pad = (x) => String(x).padStart(2, '0');
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  };
+
+  const head = (addr) => (addr || '?').replace(/[^0-9A-Za-z\u4e00-\u9fa5]/g, '').slice(0, 2) || '?';
+
+  const extOf = (name) => {
+    const m = String(name || '').match(/\.([A-Za-z0-9]+)$/);
+    return m ? m[1].toLowerCase() : '';
+  };
+
+  const debounce = (fn, wait = 320) => {
+    let t;
+    return (...args) => { clearTimeout(t); t = setTimeout(() => fn(...args), wait); };
+  };
+
+  async function api(path, opts = {}) {
+    const res = await fetch(path, opts);
+    const ct = res.headers.get('content-type') || '';
+    let data;
+    if (ct.includes('application/json')) data = await res.json().catch(() => ({}));
+    else data = await res.text();
+    if (!res.ok) throw new Error((data && data.error) || (typeof data === 'string' && data) || res.statusText);
+    return data;
+  }
+
+  const postJSON = (path, body) =>
+    api(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body || {}) });
+
+  /** 读取 NDJSON 流式响应，逐条回调 */
+  async function streamNDJSON(url, opts, onEvent, signal) {
+    const res = await fetch(url, { ...opts, signal });
+    if (!res.ok) {
+      const text = await res.text();
+      let msg = text;
+      try { msg = JSON.parse(text).error || text; } catch (_) {}
+      throw new Error(msg || res.statusText);
+    }
+    const reader = res.body.getReader();
+    const dec = new TextDecoder();
+    let buf = '';
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buf += dec.decode(value, { stream: true });
+      let idx;
+      while ((idx = buf.indexOf('\n')) >= 0) {
+        const line = buf.slice(0, idx).trim();
+        buf = buf.slice(idx + 1);
+        if (!line) continue;
+        try { onEvent(JSON.parse(line)); } catch (_) { /* 忽略半行 */ }
+      }
+    }
+    if (buf.trim()) {
+      try { onEvent(JSON.parse(buf.trim())); } catch (_) {}
+    }
+  }
+
+  // ---------- toast ----------
+  function toast(msg, kind = '') {
+    const el = document.createElement('div');
+    el.className = 'toast ' + kind;
+    el.textContent = msg;
+    $('#toastWrap').appendChild(el);
+    setTimeout(() => {
+      el.style.transition = 'opacity .25s, transform .25s';
+      el.style.opacity = '0';
+      el.style.transform = 'translateY(6px)';
+      setTimeout(() => el.remove(), 260);
+    }, 2600);
+  }
+
+  // ---------- 进度弹窗 ----------
+  const Modal = (() => {
+    const mask = $('#modal');
+    let controller = null;
+
+    function reset(title) {
+      $('#modalTitle').textContent = title || '处理中';
+      $('#modalLog').textContent = '';
+      $('#modalResult').innerHTML = '';
+      $('#modalFoot').innerHTML = '';
+      $('#modalBar').style.width = '0%';
+      $('#modalProgressText').textContent = '';
+      mask.classList.remove('hidden');
+    }
+    function hide() {
+      mask.classList.add('hidden');
+      if (controller) { controller.abort(); controller = null; }
+    }
+    function log(msg) {
+      const pre = $('#modalLog');
+      pre.textContent += msg + '\n';
+      pre.scrollTop = pre.scrollHeight;
+    }
+    function progress(done, total) {
+      const pct = total > 0 ? Math.min(100, (done / total) * 100) : 0;
+      $('#modalBar').style.width = pct.toFixed(1) + '%';
+      $('#modalProgressText').textContent = total > 0 ? `${done} / ${total}（${pct.toFixed(0)}%）` : `${done}`;
+    }
+    function result(html) { $('#modalResult').innerHTML = html; }
+    function addButton(label, cls, onClick) {
+      const b = document.createElement('button');
+      b.className = 'btn ' + (cls || 'ghost');
+      b.textContent = label;
+      b.onclick = onClick;
+      $('#modalFoot').appendChild(b);
+      return b;
+    }
+    $('#modalClose').onclick = hide;
+    mask.addEventListener('click', (e) => { if (e.target === mask) hide(); });
+
+    return {
+      reset, hide, log, progress, result, addButton,
+      setController(c) { controller = c; },
+      open(title) { reset(title); },
+    };
+  })();
+
+  // ---------- 全局状态 ----------
+  const state = {
+    adb: null,
+    devices: [],
+    current: '',
+    dataDir: '',
+    loaded: {},
+    sms: { box: 'all', q: '', offset: 0, total: 0, items: [] },
+    photos: { bucket: '', offset: 0, total: 0, items: [], selected: new Set(), retry: 0, force: false },
+    files: { path: '/sdcard', entries: [], selected: new Set() },
+    apps: { filter: 'third', q: '' },
+  };
+
+  // ---------- 设备状态 ----------
+  function renderDevices() {
+    const sel = $('#deviceSelect');
+    const list = state.devices.filter((d) => d.state === 'device' || d.state === 'unauthorized' || d.state === 'offline');
+    const prev = sel.value;
+    sel.innerHTML = '';
+    if (!list.length) {
+      const o = document.createElement('option');
+      o.textContent = '未检测到设备';
+      o.value = '';
+      sel.appendChild(o);
+    } else {
+      list.forEach((d) => {
+        const o = document.createElement('option');
+        o.value = d.serial;
+        const model = d.model && d.model !== 'unknown' ? d.model.replace(/_/g, ' ') : d.serial.slice(0, 18);
+        o.textContent = `${model} · ${d.serial.slice(0, 26)}${d.state === 'device' ? '' : '（' + d.state + '）'}`;
+        sel.appendChild(o);
+      });
+    }
+    if (state.current && list.some((d) => d.serial === state.current)) sel.value = state.current;
+    else if (prev) sel.value = prev;
+
+    const dot = $('#devDot');
+    const online = list.filter((d) => d.state === 'device').length;
+    dot.className = 'dot ' + (online ? '' : list.length ? 'warn' : 'err');
+  }
+
+  function renderAdbStatus() {
+    const el = $('#adbStatus');
+    const a = state.adb || {};
+    if (!a.available) {
+      el.innerHTML = '<span class="dot err"></span><span>adb 未就绪</span>';
+      return;
+    }
+    const online = state.devices.filter((d) => d.state === 'device').length;
+    el.innerHTML = `<span class="dot ${online ? '' : 'warn'}"></span><span>${online ? online + ' 台设备在线' : '无在线设备'} · adb 就绪</span>`;
+  }
+
+  function renderBanner() {
+    const b = $('#banner');
+    const a = state.adb || {};
+    let msg = '';
+    let kind = '';
+    if (!a.available) {
+      msg = a.error || 'adb 不可用，请安装 Android platform-tools 后重启本程序。';
+    } else if (!state.devices.length) {
+      msg = '未检测到设备：请用数据线连接手机，打开「开发者选项 → USB 调试」，并在手机上确认授权弹窗。';
+      kind = 'info';
+    } else if (!state.current) {
+      msg = '检测到多台设备或设备未授权，请在左上角选择要操作的设备。';
+      kind = 'info';
+    }
+    b.hidden = !msg;
+    b.className = 'banner ' + kind;
+    b.textContent = msg;
+  }
+
+  async function loadState() {
+    try {
+      const st = await api('/api/state');
+      state.adb = st.adb;
+      state.devices = st.devices || [];
+      state.current = st.current || '';
+      state.dataDir = st.dataDir || '';
+      $('#dataDir').textContent = state.dataDir ? '数据目录：' + state.dataDir : '';
+      renderDevices();
+      renderAdbStatus();
+      renderBanner();
+    } catch (e) {
+      toast('读取设备状态失败：' + e.message, 'err');
+    }
+  }
+
+  // ---------- 视图切换 ----------
+  const loaders = {
+    overview: loadOverview,
+    sms: loadSms,
+    photos: loadPhotos,
+    files: loadFiles,
+    apps: loadApps,
+  };
+
+  function switchView(name) {
+    $$('.nav-item').forEach((b) => b.classList.toggle('active', b.dataset.view === name));
+    $$('.view').forEach((v) => v.classList.toggle('active', v.id === 'view-' + name));
+    if (!state.loaded[name]) {
+      state.loaded[name] = true;
+      loaders[name]();
+    }
+  }
+
+  $('#nav').addEventListener('click', (e) => {
+    const btn = e.target.closest('.nav-item');
+    if (btn) switchView(btn.dataset.view);
+  });
+
+  // ---------- 概览 ----------
+  async function loadOverview() {
+    const cards = $('#overviewCards');
+    if (!state.current) {
+      cards.innerHTML = '<div class="card"><div class="card-label">设备</div><div class="card-value">未连接</div><div class="card-sub">连接手机并开启 USB 调试后刷新</div></div>';
+      $('#propList').innerHTML = '<p class="empty">暂无设备</p>';
+      return;
+    }
+    cards.innerHTML = '<div class="card skeleton" style="grid-column: span 2"></div><div class="card skeleton"></div><div class="card skeleton"></div>';
+    try {
+      const info = await api('/api/device/info');
+      renderOverview(info);
+    } catch (e) {
+      cards.innerHTML = `<div class="card" style="grid-column: span 2"><div class="card-label">读取失败</div><div class="card-sub">${esc(e.message)}</div></div>`;
+      toast('读取系统信息失败：' + e.message, 'err');
+    }
+  }
+
+  function renderOverview(info) {
+    const p = info.propMap || {};
+    const brand = p['ro.product.brand'] || '';
+    const model = p['ro.product.marketname'] || p['ro.product.model'] || '';
+    const android = p['ro.build.version.release'] || '?';
+    const sdk = p['ro.build.version.sdk'] || '';
+    const b = info.battery || {};
+    const mem = info.memory || {};
+    const storage = (info.storage || []).find((s) => s.mount.includes('/data')) || (info.storage || [])[0] || {};
+    const memUsedPct = mem.totalKb ? Math.round((mem.usedKb / mem.totalKb) * 100) : 0;
+
+    const cards = [
+      {
+        label: '设备',
+        value: `${brand} ${model}`.trim() || info.serial,
+        sub: `Android ${android}（API ${sdk}）· 序列号 ${esc(info.serial)}`,
+        wide: true,
+      },
+      {
+        label: '电池',
+        value: `${b.level || 0}%`,
+        sub: `${esc(b.statusText || '—')} · ${b.temperature ? (b.temperature / 10).toFixed(1) + '°C' : '—'} · ${b.voltage ? b.voltage + ' mV' : '—'}`,
+      },
+      {
+        label: '存储占用',
+        value: storage.totalKb ? `${fmtBytes(storage.usedKb * 1024)} / ${fmtBytes(storage.totalKb * 1024)}` : '—',
+        sub: storage.mount ? `${esc(storage.mount)} · 已用 ${storage.usePercent || 0}%` : '',
+        bar: storage.usePercent || 0,
+      },
+      {
+        label: '内存',
+        value: `${fmtBytes(mem.usedKb * 1024)} / ${fmtBytes(mem.totalKb * 1024)}`,
+        sub: `可用 ${fmtBytes(mem.availableKb * 1024)} · 已用 ${memUsedPct}%`,
+        bar: memUsedPct,
+      },
+      {
+        label: '屏幕',
+        value: esc(info.screen && info.screen.size ? info.screen.size : '—'),
+        sub: `密度 ${esc((info.screen && info.screen.density) || '—')}`,
+      },
+      {
+        label: '运行状态',
+        value: esc(info.uptime || '—'),
+        sub: `${info.cpuCores || 0} 核 · ${esc(info.cpu || '—')}`,
+      },
+      {
+        label: '数据总量',
+        value: `${info.smsCount || 0} 条短信`,
+        sub: `${info.photoCount || 0} 个照片文件已索引`,
+      },
+    ];
+
+    $('#overviewCards').innerHTML = cards
+      .map(
+        (c) => `
+      <div class="card" ${c.wide ? 'style="grid-column: span 2"' : ''}>
+        <div class="card-label">${c.label}</div>
+        <div class="card-value">${c.value}</div>
+        ${c.sub ? `<div class="card-sub">${c.sub}</div>` : ''}
+        ${c.bar != null ? `<div class="pbar" style="margin-top:10px"><div class="pbar-inner" style="width:${c.bar}%"></div></div>` : ''}
+      </div>`
+      )
+      .join('');
+
+    const props = info.props || [];
+    $('#propCount').textContent = `${props.length} 项`;
+    $('#propList').innerHTML = props.length
+      ? `<dl>${props.map((kv) => `<div class="prop-row"><dt>${esc(kv.key)}</dt><dd>${esc(kv.value)}</dd></div>`).join('')}</dl>`
+      : '<p class="empty">未读取到系统属性</p>';
+
+    if (info.smsCount) setBadge('badgeSms', info.smsCount);
+    if (info.photoCount) setBadge('badgePhotos', info.photoCount);
+  }
+
+  function setBadge(id, n) {
+    const el = $('#' + id);
+    if (!el) return;
+    el.hidden = !n;
+    el.textContent = n > 999 ? '999+' : n;
+  }
+
+  async function takeScreenshot() {
+    if (!state.current) return toast('请先连接设备', 'err');
+    const wrap = $('#shotWrap');
+    wrap.innerHTML = '<p class="empty">截屏中…</p>';
+    const img = new Image();
+    img.src = '/api/device/screenshot?t=' + Date.now();
+    img.onload = () => {
+      wrap.innerHTML = '';
+      wrap.appendChild(img);
+      $('#shotTime').textContent = new Date().toLocaleTimeString('zh-CN', { hour12: false });
+    };
+    img.onerror = () => {
+      wrap.innerHTML = '<p class="empty">截屏失败，请确认设备已授权</p>';
+    };
+  }
+
+  // ---------- 短信 ----------
+  async function loadSms(reset = true) {
+    if (!state.current) {
+      $('#smsList').innerHTML = '<p class="empty">请先连接设备</p>';
+      return;
+    }
+    if (reset) {
+      state.sms.offset = 0;
+      state.sms.items = [];
+      $('#smsList').innerHTML = '<p class="empty">读取短信中…</p>';
+    }
+    const { box, q, offset } = state.sms;
+    const params = new URLSearchParams({ box, q, offset: String(offset), limit: '100' });
+    try {
+      const data = await api('/api/sms/list?' + params);
+      state.sms.total = data.total;
+      state.sms.items = reset ? data.items : state.sms.items.concat(data.items);
+      state.sms.offset = state.sms.items.length;
+      $('#smsSummary').textContent = `共 ${data.total} 条 · 未读 ${data.unread} 条${data.filtered !== data.total ? ` · 匹配 ${data.filtered} 条` : ''}`;
+      setBadge('badgeSms', data.total);
+      renderSms();
+    } catch (e) {
+      $('#smsList').innerHTML = `<p class="empty">读取失败：${esc(e.message)}</p>`;
+    }
+  }
+
+  function renderSms() {
+    const items = state.sms.items;
+    if (!items.length) {
+      $('#smsList').innerHTML = `<p class="empty">${state.sms.q ? '没有匹配的短信' : '这台设备上没有读到短信（部分系统需要 root 权限）'}</p>`;
+      $('#smsMore').hidden = true;
+      return;
+    }
+    $('#smsList').innerHTML = items
+      .map((m) => {
+        const tag = m.type === 1 ? `<span class="tag in">接收</span>` : m.type === 2 ? `<span class="tag out">发送</span>` : `<span class="tag">${esc(m.typeText)}</span>`;
+        const unread = !m.read && m.type === 1 ? '<span class="tag unread">未读</span>' : '';
+        return `
+        <div class="sms-item">
+          <div class="sms-avatar">${esc(head(m.address))}</div>
+          <div>
+            <div class="sms-head">
+              <span class="sms-addr">${esc(m.address)}</span>
+              ${tag}${unread}
+              <span class="sms-time">${fmtTime(m.date, true)}</span>
+            </div>
+            <div class="sms-body">${esc(m.body)}</div>
+          </div>
+        </div>`;
+      })
+      .join('');
+    $('#smsMore').hidden = state.sms.items.length >= state.sms.total;
+  }
+
+  // ---------- 照片 ----------
+  async function loadPhotos(reset = true) {
+    if (!state.current) {
+      $('#photoGrid').innerHTML = '<p class="empty">请先连接设备</p>';
+      return;
+    }
+    if (reset) {
+      state.photos.offset = 0;
+      state.photos.items = [];
+      state.photos.selected.clear();
+      state.photos.retry = 0;
+      $('#photoGrid').innerHTML = '<p class="empty">正在扫描手机相册…</p>';
+    }
+    const params = new URLSearchParams({
+      offset: String(state.photos.offset),
+      limit: '60',
+      bucket: state.photos.bucket,
+    });
+    if (reset && state.photos.force) {
+      params.set('refresh', '1');
+      state.photos.force = false;
+    }
+    try {
+      const data = await api('/api/media/photos?' + params);
+      if (data.scanning) {
+        $('#photoSummary').textContent = '正在扫描手机相册（文件较多时需要十几秒）…';
+        if (state.photos.retry++ < 20) {
+          setTimeout(() => loadPhotos(false), 2000);
+        }
+        return;
+      }
+      state.photos.total = data.total;
+      state.photos.items = reset ? data.items : state.photos.items.concat(data.items);
+      state.photos.offset = state.photos.items.length;
+      $('#photoSummary').textContent = `共 ${data.allTotal} 张照片 · 当前筛选 ${data.total} 张`;
+      setBadge('badgePhotos', data.allTotal);
+
+      const sel = $('#photoBucket');
+      const cur = state.photos.bucket;
+      sel.innerHTML = `<option value="">全部相册（${data.allTotal}）</option>` +
+        (data.buckets || []).map((b) => `<option value="${esc(b.name)}">${esc(b.name)}（${b.count}）</option>`).join('');
+      sel.value = cur;
+
+      renderPhotos();
+    } catch (e) {
+      $('#photoGrid').innerHTML = `<p class="empty">读取照片失败：${esc(e.message)}</p>`;
+    }
+  }
+
+  function renderPhotos() {
+    const items = state.photos.items;
+    if (!items.length) {
+      $('#photoGrid').innerHTML = '<p class="empty">没有找到照片</p>';
+      $('#photoMore').hidden = true;
+      return;
+    }
+    $('#photoGrid').innerHTML = items
+      .map((it, i) => {
+        const selected = state.photos.selected.has(it.path);
+        return `
+        <div class="photo ${selected ? 'selected' : ''}" data-index="${i}">
+          <img loading="lazy" src="/api/media/thumb?path=${encodeURIComponent(it.path)}&w=320&v=${it.mtime}"
+               alt="${esc(it.name)}" onerror="this.parentElement.classList.add('broken');this.remove()" />
+          <input type="checkbox" class="pick" ${selected ? 'checked' : ''} />
+          <div class="ph-meta">${esc(it.name)} · ${fmtBytes(it.size)}</div>
+        </div>`;
+      })
+      .join('');
+    $('#photoMore').hidden = state.photos.items.length >= state.photos.total;
+    updatePhotoSelected();
+  }
+
+  function updatePhotoSelected() {
+    const n = state.photos.selected.size;
+    $('#photoSelected').textContent = n ? `已选择 ${n} 张` : '未选择（默认拉取全部）';
+    $('#btnPhotoPull').textContent = n ? `拉取 ${n} 张到电脑` : '拉取全部到电脑';
+  }
+
+  $('#photoGrid').addEventListener('click', (e) => {
+    const card = e.target.closest('.photo');
+    if (!card) return;
+    const idx = Number(card.dataset.index);
+    if (e.target.classList.contains('pick')) {
+      selectPhoto(idx, e.target.checked);
+      e.stopPropagation();
+      return;
+    }
+    openLightbox(idx);
+  });
+
+  function selectPhoto(idx, on) {
+    const it = state.photos.items[idx];
+    if (!it) return;
+    if (on) state.photos.selected.add(it.path);
+    else state.photos.selected.delete(it.path);
+    const card = $$('.photo')[idx];
+    if (card) card.classList.toggle('selected', on);
+    updatePhotoSelected();
+  }
+
+  $('#photoSelectAll').addEventListener('change', (e) => {
+    state.photos.items.forEach((it, i) => {
+      if (e.target.checked) state.photos.selected.add(it.path);
+      else state.photos.selected.delete(it.path);
+      const card = $$('.photo')[i];
+      if (card) {
+        card.classList.toggle('selected', e.target.checked);
+        const cb = $('.pick', card);
+        if (cb) cb.checked = e.target.checked;
+      }
+    });
+    updatePhotoSelected();
+  });
+
+  async function pullPhotos() {
+    if (!state.current) return toast('请先连接设备', 'err');
+    const paths = Array.from(state.photos.selected);
+    const all = paths.length === 0;
+    const total = all ? state.photos.total : paths.length;
+    if (!total) return toast('没有可拉取的照片', 'err');
+
+    Modal.open(all ? '拉取全部照片' : '拉取所选照片');
+    Modal.log(`准备拉取 ${total} 张照片（保持原有相册目录结构）`);
+    const ctrl = new AbortController();
+    Modal.setController(ctrl);
+    Modal.addButton('停止', 'ghost', () => Modal.hide());
+    let finalDir = '';
+    try {
+      await streamNDJSON(
+        '/api/media/pull',
+        { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ paths, all, bucket: state.photos.bucket }), signal: ctrl.signal },
+        (ev) => {
+          if (ev.type === 'log') Modal.log(ev.message);
+          else if (ev.type === 'progress') Modal.progress(ev.done, ev.total);
+          else if (ev.type === 'done') {
+            finalDir = ev.result.dir;
+            Modal.progress(ev.result.total, ev.result.total);
+            Modal.result(
+              `<div class="ok">拉取完成：成功 ${ev.result.done} 个${ev.result.failed ? `，失败 ${ev.result.failed} 个` : ''}</div>
+               <span class="path">${esc(ev.result.dir)}</span>`
+            );
+            Modal.addButton('打开目录', 'primary', () => revealDir(finalDir));
+          } else if (ev.type === 'error') Modal.log('错误：' + ev.message);
+        },
+        ctrl.signal
+      );
+      toast('照片拉取完成', 'ok');
+    } catch (e) {
+      if (e.name !== 'AbortError') {
+        Modal.log('已中断或失败：' + e.message);
+        toast('拉取失败：' + e.message, 'err');
+      }
+    }
+  }
+
+  async function revealDir(dir) {
+    try {
+      await postJSON('/api/system/reveal', { path: dir });
+    } catch (e) {
+      toast('打开目录失败：' + e.message, 'err');
+    }
+  }
+
+  // ---------- 大图预览 ----------
+  let lbIndex = 0;
+  function openLightbox(idx) {
+    lbIndex = idx;
+    paintLightbox();
+    $('#lightbox').classList.remove('hidden');
+  }
+  function paintLightbox() {
+    const it = state.photos.items[lbIndex];
+    if (!it) return closeLightbox();
+    const url = '/api/media/raw?path=' + encodeURIComponent(it.path);
+    $('#lbImg').src = url;
+    $('#lbName').textContent = `${it.name} · ${fmtBytes(it.size)} · ${fmtTime(it.mtime)}（${lbIndex + 1}/${state.photos.items.length}）`;
+    $('#lbDownload').href = url + '&download=1';
+  }
+  function closeLightbox() { $('#lightbox').classList.add('hidden'); $('#lbImg').src = ''; }
+  $('#lbClose').onclick = closeLightbox;
+  $('#lbPrev').onclick = () => { if (lbIndex > 0) { lbIndex--; paintLightbox(); } };
+  $('#lbNext').onclick = () => { if (lbIndex < state.photos.items.length - 1) { lbIndex++; paintLightbox(); } };
+  document.addEventListener('keydown', (e) => {
+    if ($('#lightbox').classList.contains('hidden')) return;
+    if (e.key === 'Escape') closeLightbox();
+    if (e.key === 'ArrowLeft') $('#lbPrev').click();
+    if (e.key === 'ArrowRight') $('#lbNext').click();
+  });
+
+  // ---------- 文件 ----------
+  async function loadFiles(path) {
+    if (!state.current) {
+      $('#fileBody').innerHTML = '<tr><td colspan="5" class="empty">请先连接设备</td></tr>';
+      return;
+    }
+    if (path) state.files.path = path;
+    state.files.selected.clear();
+    $('#fileSelectAll').checked = false;
+    $('#fileBody').innerHTML = '<tr><td colspan="5" class="empty">读取中…</td></tr>';
+    try {
+      const data = await api('/api/fs/list?path=' + encodeURIComponent(state.files.path));
+      state.files.path = data.path;
+      state.files.entries = data.entries;
+      renderCrumbs(data.path, data.parent);
+      renderFileRows(data.entries);
+      $('#fileSummary').textContent = `${data.entries.length} 项 · ${data.path}`;
+    } catch (e) {
+      state.files.entries = [];
+      $('#fileBody').innerHTML = `<tr><td colspan="5" class="empty">读取失败：${esc(e.message)}</td></tr>`;
+    }
+  }
+
+  function renderCrumbs(path, parent) {
+    const parts = path.split('/').filter(Boolean);
+    let acc = '';
+    const html = ['<span class="crumb" data-path="/sdcard">根目录</span>'];
+    parts.forEach((p, i) => {
+      acc += '/' + p;
+      const cur = acc;
+      html.push('<span class="crumb-sep">/</span>');
+      html.push(`<span class="crumb ${i === parts.length - 1 ? 'last' : ''}" data-path="${esc(cur)}">${esc(p)}</span>`);
+    });
+    $('#crumbs').innerHTML = html.join('');
+  }
+
+  $('#crumbs').addEventListener('click', (e) => {
+    const c = e.target.closest('.crumb');
+    if (c) loadFiles(c.dataset.path);
+  });
+
+  function fileIcon(entry) {
+    if (entry.dir) return '<span class="file-icon dir">📁</span>';
+    const ext = extOf(entry.name);
+    if (['jpg', 'jpeg', 'png', 'gif', 'webp', 'heic'].includes(ext)) return '<span class="file-icon img">🖼</span>';
+    if (ext === 'apk') return '<span class="file-icon apk">📦</span>';
+    if (['mp4', 'mov', 'mkv', 'avi'].includes(ext)) return '<span class="file-icon">🎬</span>';
+    if (['mp3', 'wav', 'flac', 'm4a'].includes(ext)) return '<span class="file-icon">🎵</span>';
+    if (['zip', 'rar', '7z', 'tar', 'gz'].includes(ext)) return '<span class="file-icon">🗜</span>';
+    if (['txt', 'log', 'md', 'json', 'xml', 'csv'].includes(ext)) return '<span class="file-icon">📄</span>';
+    return '<span class="file-icon">📄</span>';
+  }
+
+  function renderFileRows(entries) {
+    if (!entries.length) {
+      $('#fileBody').innerHTML = '<tr><td colspan="5" class="empty">这个目录是空的</td></tr>';
+      return;
+    }
+    $('#fileBody').innerHTML = entries
+      .map(
+        (f, i) => `
+      <tr class="${f.dir ? 'row-dir' : ''}" data-index="${i}">
+        <td><input type="checkbox" class="file-pick" ${state.files.selected.has(f.path) ? 'checked' : ''} /></td>
+        <td>
+          <div class="name-cell">
+            ${fileIcon(f)}
+            <span class="nm" title="${esc(f.path)}">${esc(f.name)}</span>
+          </div>
+        </td>
+        <td class="muted">${f.dir ? '—' : fmtBytes(f.size)}</td>
+        <td class="muted">${fmtTime(f.mtime)}</td>
+        <td>
+          <div class="row-actions">
+            ${
+              f.dir
+                ? ''
+                : `<a class="btn sm ghost" href="/api/fs/download?path=${encodeURIComponent(f.path)}">下载</a>`
+            }
+            <button class="btn sm danger" data-act="del" data-path="${esc(f.path)}">删除</button>
+          </div>
+        </td>
+      </tr>`
+      )
+      .join('');
+  }
+
+  $('#fileBody').addEventListener('click', async (e) => {
+    const del = e.target.closest('[data-act="del"]');
+    if (del) {
+      const p = del.dataset.path;
+      if (!confirm(`确认删除手机上的\n${p}\n（不可恢复）`)) return;
+      try {
+        await postJSON('/api/fs/remove', { paths: [p] });
+        toast('已删除', 'ok');
+        loadFiles();
+      } catch (err) {
+        toast('删除失败：' + err.message, 'err');
+      }
+      return;
+    }
+    const pick = e.target.classList.contains('file-pick');
+    const row = e.target.closest('tr');
+    if (!row) return;
+    const entry = state.files.entries[Number(row.dataset.index)];
+    if (!entry) return;
+    if (pick) {
+      if (e.target.checked) state.files.selected.add(entry.path);
+      else state.files.selected.delete(entry.path);
+      return;
+    }
+    if (entry.dir) loadFiles(entry.path);
+  });
+
+  $('#fileSelectAll').addEventListener('change', (e) => {
+    if (e.target.checked) state.files.entries.forEach((f) => state.files.selected.add(f.path));
+    else state.files.selected.clear();
+    $$('.file-pick').forEach((cb) => { cb.checked = e.target.checked; });
+  });
+
+  async function uploadFiles(files) {
+    if (!state.current) return toast('请先连接设备', 'err');
+    if (!files || !files.length) return;
+    const dir = state.files.path;
+    const form = new FormData();
+    form.append('path', dir);
+    Array.from(files).forEach((f) => form.append('files', f));
+
+    Modal.open('推送文件到手机');
+    Modal.log(`目标目录：${dir}`);
+    Modal.log(`共 ${files.length} 个文件：` + Array.from(files).map((f) => f.name).join('、'));
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', '/api/fs/upload');
+    xhr.upload.onprogress = (ev) => { if (ev.lengthComputable) Modal.progress(ev.loaded, ev.total); };
+    xhr.onload = () => {
+      try {
+        const data = JSON.parse(xhr.responseText);
+        if (xhr.status >= 200 && xhr.status < 300) {
+          Modal.result(`<div class="ok">推送完成</div>` + data.pushed.map((p) => `<span class="path">${esc(p)}</span>`).join(''));
+          Modal.addButton('刷新列表', 'primary', () => { Modal.hide(); loadFiles(); });
+          toast('文件已推送到手机', 'ok');
+        } else {
+          Modal.log('失败：' + (data.error || xhr.statusText));
+          toast('推送失败：' + (data.error || xhr.statusText), 'err');
+        }
+      } catch (err) {
+        Modal.log('失败：' + xhr.responseText);
+      }
+    };
+    xhr.onerror = () => toast('网络错误，推送失败', 'err');
+    xhr.send(form);
+  }
+
+  $('#btnUpload').onclick = () => $('#fileInput').click();
+  $('#fileInput').onchange = (e) => {
+    uploadFiles(e.target.files);
+    e.target.value = '';
+  };
+
+  const drop = $('#fileDrop');
+  ['dragenter', 'dragover'].forEach((ev) =>
+    drop.addEventListener(ev, (e) => { e.preventDefault(); drop.classList.add('dragover'); })
+  );
+  ['dragleave', 'drop'].forEach((ev) =>
+    drop.addEventListener(ev, (e) => { e.preventDefault(); drop.classList.remove('dragover'); })
+  );
+  drop.addEventListener('drop', (e) => {
+    if (e.dataTransfer && e.dataTransfer.files.length) uploadFiles(e.dataTransfer.files);
+  });
+
+  async function pullSelectedFiles() {
+    const paths = Array.from(state.files.selected);
+    if (!paths.length) return toast('请先勾选要拉取的文件', 'err');
+    Modal.open('拉取文件到电脑');
+    const ctrl = new AbortController();
+    Modal.setController(ctrl);
+    Modal.addButton('停止', 'ghost', () => Modal.hide());
+    try {
+      await streamNDJSON(
+        '/api/fs/pull',
+        { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ paths }), signal: ctrl.signal },
+        (ev) => {
+          if (ev.type === 'log') Modal.log(ev.message);
+          else if (ev.type === 'progress') Modal.progress(ev.done, ev.total);
+          else if (ev.type === 'done') {
+            Modal.result(
+              `<div class="ok">拉取完成：成功 ${ev.result.done} 个${ev.result.failed ? `，失败 ${ev.result.failed} 个` : ''}</div>
+               <span class="path">${esc(ev.result.dir)}</span>`
+            );
+            Modal.addButton('打开目录', 'primary', () => revealDir(ev.result.dir));
+          } else if (ev.type === 'error') Modal.log('错误：' + ev.message);
+        },
+        ctrl.signal
+      );
+    } catch (e) {
+      if (e.name !== 'AbortError') toast('拉取失败：' + e.message, 'err');
+    }
+  }
+
+  async function mkdir() {
+    const name = prompt('新建文件夹名称（在当前目录下）');
+    if (!name) return;
+    try {
+      await postJSON('/api/fs/mkdir', { path: state.files.path + '/' + name });
+      toast('已创建 ' + name, 'ok');
+      loadFiles();
+    } catch (e) {
+      toast('创建失败：' + e.message, 'err');
+    }
+  }
+
+  // ---------- 应用 ----------
+  async function loadApps() {
+    if (!state.current) {
+      $('#appBody').innerHTML = '<tr><td colspan="4" class="empty">请先连接设备</td></tr>';
+      return;
+    }
+    $('#appBody').innerHTML = '<tr><td colspan="4" class="empty">读取中…</td></tr>';
+    const params = new URLSearchParams({ filter: state.apps.filter, q: state.apps.q });
+    try {
+      const data = await api('/api/apps?' + params);
+      $('#appSummary').textContent = `${data.total} 个应用`;
+      renderApps(data.items);
+    } catch (e) {
+      $('#appBody').innerHTML = `<tr><td colspan="4" class="empty">读取失败：${esc(e.message)}</td></tr>`;
+    }
+  }
+
+  function renderApps(items) {
+    if (!items.length) {
+      $('#appBody').innerHTML = '<tr><td colspan="4" class="empty">没有匹配的应用</td></tr>';
+      return;
+    }
+    $('#appBody').innerHTML = items
+      .map(
+        (a) => `
+      <tr>
+        <td class="mono">${esc(a.package)}</td>
+        <td class="muted">${a.versionCode || '—'}</td>
+        <td>${a.system ? '<span class="tag">系统</span>' : '<span class="tag in">第三方</span>'}</td>
+        <td>
+          <div class="row-actions">
+            ${a.apkPath ? `<a class="btn sm ghost" href="/api/fs/download?path=${encodeURIComponent(a.apkPath)}">导出 APK</a>` : ''}
+            <button class="btn sm danger" data-uninstall="${esc(a.package)}">卸载</button>
+          </div>
+        </td>
+      </tr>`
+      )
+      .join('');
+  }
+
+  $('#appBody').addEventListener('click', async (e) => {
+    const btn = e.target.closest('[data-uninstall]');
+    if (!btn) return;
+    const pkg = btn.dataset.uninstall;
+    if (!confirm(`确认从手机卸载 ${pkg}？`)) return;
+    btn.disabled = true;
+    try {
+      await postJSON('/api/apps/uninstall', { package: pkg });
+      toast('已卸载 ' + pkg, 'ok');
+      loadApps();
+    } catch (err) {
+      toast('卸载失败：' + err.message, 'err');
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  async function installApk(file) {
+    if (!state.current) return toast('请先连接设备', 'err');
+    if (!file) return;
+    if (!/\.apk$/i.test(file.name)) return toast('请选择 .apk 文件', 'err');
+
+    Modal.open('安装 APK');
+    Modal.log(`准备安装 ${file.name}（${fmtBytes(file.size)}）`);
+    Modal.progress(0, 100);
+    const form = new FormData();
+    form.append('apk', file);
+    const ctrl = new AbortController();
+    Modal.setController(ctrl);
+    try {
+      await streamNDJSON(
+        '/api/apps/install',
+        { method: 'POST', body: form, signal: ctrl.signal },
+        (ev) => {
+          if (ev.type === 'log') {
+            Modal.log(ev.message);
+            if (/^\s*\d+%/.test(ev.message) || ev.message.includes('%')) {
+              const m = ev.message.match(/(\d+)%/);
+              if (m) Modal.progress(Number(m[1]), 100);
+            }
+          } else if (ev.type === 'done') {
+            Modal.progress(100, 100);
+            Modal.result(`<div class="ok">${esc(ev.result.message || '安装完成')}</div>`);
+            Modal.addButton('完成', 'primary', () => { Modal.hide(); loadApps(); });
+            toast('安装成功', 'ok');
+          } else if (ev.type === 'error') {
+            Modal.log('错误：' + ev.message);
+            Modal.result(`<div style="color:#ff9d9d">安装失败：${esc(ev.message)}</div>`);
+            toast('安装失败：' + ev.message, 'err');
+          }
+        },
+        ctrl.signal
+      );
+    } catch (e) {
+      if (e.name !== 'AbortError') {
+        Modal.log('失败：' + e.message);
+        toast('安装失败：' + e.message, 'err');
+      }
+    }
+  }
+
+  // ---------- 一键采集 ----------
+  async function collect(includePhotos) {
+    Modal.open('一键采集手机信息');
+    Modal.log('开始采集：系统信息 → 短信 → 照片清单 → 应用 → 文件树');
+    const ctrl = new AbortController();
+    Modal.setController(ctrl);
+    Modal.addButton('停止', 'ghost', () => Modal.hide());
+    try {
+      await streamNDJSON(
+        '/api/collect',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ includePhotos }),
+          signal: ctrl.signal,
+        },
+        (ev) => {
+          if (ev.type === 'log') Modal.log(ev.message);
+          else if (ev.type === 'progress') Modal.progress(ev.done, ev.total);
+          else if (ev.type === 'done') {
+            Modal.progress(1, 1);
+            Modal.result(`
+              <div class="ok">采集完成：短信 ${ev.result.sms} 条、照片 ${ev.result.photos} 个、文件 ${ev.result.files} 个</div>
+              <div class="muted" style="margin-top:8px">报告目录（含 system-info.json / sms.csv / photos.json / apps.json / files.json / summary.md）</div>
+              <span class="path">${esc(ev.result.dir)}</span>`);
+            Modal.addButton('打开目录', 'primary', () => revealDir(ev.result.dir));
+            Modal.addButton('关闭', 'ghost', () => Modal.hide());
+            toast('采集完成', 'ok');
+            if (state.loaded.overview) loadOverview();
+          } else if (ev.type === 'error') {
+            Modal.log('错误：' + ev.message);
+          }
+        },
+        ctrl.signal
+      );
+    } catch (e) {
+      if (e.name !== 'AbortError') {
+        Modal.log('采集失败：' + e.message);
+        toast('采集失败：' + e.message, 'err');
+      }
+    }
+  }
+
+  $('#btnCollect').onclick = () => {
+    if (!state.current) return toast('请先连接设备', 'err');
+    Modal.open('一键采集手机信息');
+    Modal.log('将采集系统信息、全部短信、照片清单、应用列表和文件树，保存到本机数据目录。');
+    Modal.addButton('仅采集清单', 'primary', () => collect(false));
+    Modal.addButton('并复制全部照片', 'ghost', () => collect(true));
+    Modal.addButton('取消', 'ghost', () => Modal.hide());
+  };
+
+  // ---------- 事件绑定 ----------
+  $('#deviceSelect').onchange = async (e) => {
+    try {
+      await postJSON('/api/device/select', { serial: e.target.value });
+      state.current = e.target.value;
+      state.loaded = {};
+      state.sms.items = [];
+      state.photos.items = [];
+      state.files.selected.clear();
+      renderBanner();
+      switchView($$('.nav-item.active')[0].dataset.view);
+    } catch (err) {
+      toast('切换设备失败：' + err.message, 'err');
+    }
+  };
+
+  $('#btnRefreshDevices').onclick = async () => {
+    await loadState();
+    toast('设备列表已刷新');
+  };
+
+  $('#btnConnect').onclick = async () => {
+    const addr = prompt('输入无线调试地址（手机与电脑需在同一网络）\n例如 192.168.1.20:5555');
+    if (!addr) return;
+    try {
+      const r = await postJSON('/api/device/connect', { address: addr.trim() });
+      toast(r.message || '连接成功', 'ok');
+      await loadState();
+    } catch (e) {
+      toast('连接失败：' + e.message, 'err');
+    }
+  };
+
+  $('#btnReloadInfo').onclick = loadOverview;
+  $('#btnScreenshot').onclick = takeScreenshot;
+
+  $('#smsBox').addEventListener('click', (e) => {
+    const b = e.target.closest('.seg');
+    if (!b) return;
+    $$('#smsBox .seg').forEach((s) => s.classList.toggle('active', s === b));
+    state.sms.box = b.dataset.box;
+    loadSms(true);
+  });
+  $('#smsSearch').addEventListener('input', debounce((e) => { state.sms.q = e.target.value.trim(); loadSms(true); }));
+  $('#btnSmsReload').onclick = () => loadSms(true);
+  $('#btnSmsMore').onclick = () => loadSms(false);
+
+  $('#photoBucket').onchange = (e) => {
+    state.photos.bucket = e.target.value;
+    loadPhotos(true);
+  };
+  $('#btnPhotoRescan').onclick = () => {
+    state.photos.force = true;
+    state.photos.retry = 0;
+    loadPhotos(true);
+  };
+  $('#btnPhotoPull').onclick = pullPhotos;
+  $('#btnPhotoMore').onclick = () => loadPhotos(false);
+
+  $('#btnMkdir').onclick = mkdir;
+  $('#btnPullSelected').onclick = pullSelectedFiles;
+
+  $('#appFilter').addEventListener('click', (e) => {
+    const b = e.target.closest('.seg');
+    if (!b) return;
+    $$('#appFilter .seg').forEach((s) => s.classList.toggle('active', s === b));
+    state.apps.filter = b.dataset.filter;
+    loadApps();
+  });
+  $('#appSearch').addEventListener('input', debounce((e) => { state.apps.q = e.target.value.trim(); loadApps(); }));
+  $('#btnAppsReload').onclick = loadApps;
+  $('#btnInstall').onclick = () => $('#apkInput').click();
+  $('#apkInput').onchange = (e) => {
+    installApk(e.target.files[0]);
+    e.target.value = '';
+  };
+
+  // ---------- 启动 ----------
+  (async function init() {
+    await loadState();
+    state.loaded.overview = true;
+    loadOverview();
+    setInterval(loadState, 20000);
+  })();
+})();
