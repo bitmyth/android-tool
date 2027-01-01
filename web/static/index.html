@@ -161,6 +161,15 @@
 
         <div class="photo-grid" id="photoGrid"><p class="empty">正在扫描手机相册…</p></div>
         <div class="load-more" id="photoMore" hidden><button class="btn ghost" id="btnPhotoMore">加载更多</button></div>
+
+        <div class="sel-bar hidden" id="photoSelBar">
+          <span class="sel-bar-count" id="photoSelCount">已选 0 张</span>
+          <div class="sel-bar-acts">
+            <button class="btn ghost sm" id="btnSelDownload">下载到电脑</button>
+            <button class="btn danger sm" id="btnSelDelete">删除</button>
+            <button class="btn ghost sm" id="btnSelCancel">取消</button>
+          </div>
+        </div>
       </section>
 
       <!-- 文件 -->

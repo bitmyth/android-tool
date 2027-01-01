@@ -272,6 +272,8 @@
     }
     if (prev && prev.id === 'view-logs' && name !== 'logs') pauseLogStream(true); // 离开日志页停止拉日志
     if (name === 'logs' && state.loaded.logs && !state.logs.running && state.current) startLogStream(); // 回到日志页继续
+    if (name !== 'photos') document.body.classList.remove('has-selbar'); // 离开照片页收掉底部选择栏的偏移
+    if (name === 'photos' && state.loaded.photos) updatePhotoSelected(); // 回到照片页按现有选择恢复
     if (!state.loaded[name]) {
       state.loaded[name] = true;
       loaders[name]();
@@ -539,6 +541,22 @@
     const n = state.photos.selected.size;
     $('#photoSelected').textContent = n ? `已选择 ${n} 张` : '未选择（默认拉取全部）';
     $('#btnPhotoPull').textContent = n ? `拉取 ${n} 张到电脑` : '拉取全部到电脑';
+    // 有选中就弹出底部操作栏（框选、勾选、全选都走这里）
+    $('#photoSelCount').textContent = `已选 ${n} 张`;
+    $('#photoSelBar').classList.toggle('hidden', n === 0);
+    document.body.classList.toggle('has-selbar', n > 0);
+  }
+
+  // 清空当前选择，并把卡片上的勾一并撤掉
+  function clearPhotoSelection() {
+    state.photos.selected.clear();
+    $$('.photo').forEach((card) => {
+      card.classList.remove('selected');
+      const cb = $('.pick', card);
+      if (cb) cb.checked = false;
+    });
+    $('#photoSelectAll').checked = false;
+    updatePhotoSelected();
   }
 
   $('#photoGrid').addEventListener('click', (e) => {
@@ -800,13 +818,23 @@
     paintLightbox();
   }
 
-  $('#btnPhotoDelete').addEventListener('click', () => {
+  function deleteSelectedPhotos() {
     if (!state.current) return toast('请先连接设备', 'err');
     const paths = Array.from(state.photos.selected);
     if (!paths.length) return toast('请先勾选要删除的照片', 'err');
     if (!confirm(`确认从手机删除选中的 ${paths.length} 张照片？\n删除后不可恢复。`)) return;
     deletePhotos(paths);
+  }
+
+  $('#btnPhotoDelete').addEventListener('click', deleteSelectedPhotos);
+
+  // 底部操作栏：下载 / 删除 / 取消
+  $('#btnSelDownload').addEventListener('click', () => {
+    if (!state.photos.selected.size) return toast('请先选择照片', 'err');
+    pullPhotos();
   });
+  $('#btnSelDelete').addEventListener('click', deleteSelectedPhotos);
+  $('#btnSelCancel').addEventListener('click', clearPhotoSelection);
 
   async function pullPhotos() {
     if (!state.current) return toast('请先连接设备', 'err');
@@ -1356,7 +1384,7 @@
       .map(
         (a) => `
       <tr>
-        <td class="mono"><span class="app-link" data-detail="${esc(a.package)}">${esc(a.package)}</span></td>
+        <td class="mono"><span class="app-link" data-detail="${esc(a.package)}" title="${esc(a.package)}">${esc(a.package)}</span></td>
         <td class="muted">${a.versionCode || '—'}</td>
         <td>${a.system ? '<span class="tag">系统</span>' : '<span class="tag in">第三方</span>'}</td>
         <td>
