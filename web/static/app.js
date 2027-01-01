@@ -173,6 +173,9 @@
     cast: { running: false, frames: 0, t0: 0, timer: null },
   };
 
+  // 录制状态：rendered 是已渲染的行数，用于向服务端要增量
+  const rec = { rendered: 0, total: 0, steps: 0, recording: false, timer: 0, replaying: false };
+
   // ---------- 设备状态 ----------
   function renderDevices() {
     const sel = $('#deviceSelect');
@@ -262,7 +265,11 @@
     const prev = $('.view.active');
     $$('.nav-item').forEach((b) => b.classList.toggle('active', b.dataset.view === name));
     $$('.view').forEach((v) => v.classList.toggle('active', v.id === 'view-' + name));
-    if (prev && prev.id === 'view-cast' && name !== 'cast') stopCast(true); // 离开投屏页释放连接
+    if (prev && prev.id === 'view-cast' && name !== 'cast') {
+      stopCast(true); // 离开投屏页释放连接
+      recStopPoll();
+      loadRecFiles();
+    }
     if (prev && prev.id === 'view-logs' && name !== 'logs') pauseLogStream(true); // 离开日志页停止拉日志
     if (name === 'logs' && state.loaded.logs && !state.logs.running && state.current) startLogStream(); // 回到日志页继续
     if (!state.loaded[name]) {
@@ -1622,6 +1629,14 @@
   $('#btnCastStop').onclick = () => stopCast(false);
   $('#btnCastShot').onclick = castScreenshot;
   $('#btnCastFull').onclick = toggleCastFull;
+  $('#castControl').onchange = () => {
+    if (!$('#castControl').checked) {
+      castFocusKeys(false);
+      toast('已关闭鼠标键盘控制');
+    }
+  };
+  bindCastInput();
+  initRecordUI();
   document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape' && $('#castStage').classList.contains('full')) {
       toggleCastFull();
@@ -1927,6 +1942,9 @@
       $('#castFoot').textContent = '未连接设备';
       return;
     }
+    recSync();
+    recStartPoll();
+    loadRecFiles();
     try {
       const meta = await api('/api/device/screen/meta');
       const smoothOpt = $('#castMode').querySelector('option[value="smooth"]');
@@ -2065,6 +2083,7 @@
   function stopCast(silent) {
     const c = state.cast;
     if (!c.running) return;
+    castFocusKeys(false);
     c.running = false;
     clearInterval(c.timer);
     c.timer = null;
@@ -2082,6 +2101,392 @@
     const on = stage.classList.toggle('full');
     document.body.classList.toggle('cast-full', on);
     $('#btnCastFull').textContent = on ? '退出全屏' : '全屏';
+  }
+
+  // ---------- 投屏页的鼠标 / 键盘控制 ----------
+  const CAST_KEYS = {
+    Enter: 'ENTER',
+    Backspace: 'DEL',
+    Delete: 'FORWARD_DEL',
+    Escape: 'BACK',
+    Tab: 'TAB',
+    ArrowUp: 'UP',
+    ArrowDown: 'DOWN',
+    ArrowLeft: 'LEFT',
+    ArrowRight: 'RIGHT',
+    Home: 'MOVE_HOME',
+    End: 'MOVE_END',
+    PageUp: 'PAGE_UP',
+    PageDown: 'PAGE_DOWN',
+  };
+
+  function castControlOn() {
+    const el = $('#castControl');
+    return !!(el && el.checked) && state.cast.painted && state.cast.running;
+  }
+
+  // 归一化坐标：canvas 位图与 CSS 尺寸等比，直接按显示区域换算
+  function castPoint(ev) {
+    const cv = $('#castCanvas');
+    const r = cv.getBoundingClientRect();
+    if (!r.width || !r.height) return null;
+    return {
+      nx: Math.min(1, Math.max(0, (ev.clientX - r.left) / r.width)),
+      ny: Math.min(1, Math.max(0, (ev.clientY - r.top) / r.height)),
+      fw: cv.width,
+      fh: cv.height,
+    };
+  }
+
+  let castErrAt = 0;
+  function castInputFailed(e) {
+    const now = Date.now();
+    if (now - castErrAt < 2000) return; // 连续拖动时别刷屏
+    castErrAt = now;
+    toast('操作手机失败：' + e.message, 'err');
+  }
+
+  function castSend(path, body) {
+    if (!state.current) return;
+    postJSON(path, body).catch(castInputFailed);
+  }
+
+  function castFocusKeys(focus) {
+    const keys = $('#castKeys');
+    if (!keys) return;
+    if (focus && castControlOn()) {
+      keys.focus({ preventScroll: true });
+      $('#castCanvas').classList.add('controlling');
+    } else {
+      keys.blur();
+      $('#castCanvas').classList.remove('controlling');
+    }
+  }
+
+  function bindCastInput() {
+    const stage = $('#castStage');
+    const cv = $('#castCanvas');
+    const keys = $('#castKeys');
+    let drag = null;
+    let wheelAcc = 0;
+    let wheelPoint = null;
+    let wheelTimer = null;
+
+    stage.addEventListener('pointerdown', (ev) => {
+      if (!castControlOn() || ev.target !== cv) return;
+      ev.preventDefault();
+      castFocusKeys(true);
+      const p = castPoint(ev);
+      if (!p) return;
+      if (ev.button === 2) { // 右键 = 返回
+        castSend('/api/device/key', { key: 'BACK' });
+        return;
+      }
+      if (ev.button === 1) { // 中键 = 桌面
+        castSend('/api/device/key', { key: 'HOME' });
+        return;
+      }
+      if (ev.button !== 0) return;
+      drag = { x0: p.nx, y0: p.ny, x1: p.nx, y1: p.ny, t0: Date.now(), moved: false, fw: p.fw, fh: p.fh };
+      cv.setPointerCapture(ev.pointerId);
+    });
+
+    stage.addEventListener('pointermove', (ev) => {
+      if (!drag || !castControlOn()) return;
+      const p = castPoint(ev);
+      if (!p) return;
+      drag.x1 = p.nx;
+      drag.y1 = p.ny;
+      // 阈值按设备像素算：手势抖动 8 像素以内仍算点击
+      if (Math.abs(p.nx - drag.x0) * drag.fw > 8 || Math.abs(p.ny - drag.y0) * drag.fh > 8) drag.moved = true;
+    });
+
+    const releaseDrag = (ev) => {
+      if (!drag) return;
+      const d = drag;
+      drag = null;
+      if (!castControlOn()) return;
+      const p = ev && ev.clientX != null ? castPoint(ev) : null;
+      if (p) { d.x1 = p.nx; d.y1 = p.ny; }
+      if (!d.moved) {
+        castSend('/api/device/tap', { nx: d.x0, ny: d.y0, fw: d.fw, fh: d.fh });
+        return;
+      }
+      const duration = Math.min(1500, Math.max(80, Date.now() - d.t0));
+      castSend('/api/device/swipe', { nx1: d.x0, ny1: d.y0, nx2: d.x1, ny2: d.y1, fw: d.fw, fh: d.fh, duration });
+    };
+    stage.addEventListener('pointerup', releaseDrag);
+    stage.addEventListener('pointercancel', releaseDrag);
+
+    stage.addEventListener('contextmenu', (ev) => {
+      if (castControlOn()) ev.preventDefault();
+    });
+
+    // 滚轮：80ms 窗口内的滚动量合并成一次滑动，避免一格滚轮刷出一条命令
+    const flushWheel = () => {
+      wheelTimer = null;
+      const delta = wheelAcc;
+      const p = wheelPoint;
+      wheelAcc = 0;
+      wheelPoint = null;
+      if (!delta || !p || !castControlOn()) return;
+      const distance = Math.min(0.5, Math.max(0.1, Math.abs(delta) / 800));
+      castSend('/api/device/scroll', { nx: p.nx, ny: p.ny, fw: p.fw, fh: p.fh, delta, distance });
+    };
+    stage.addEventListener(
+      'wheel',
+      (ev) => {
+        if (!castControlOn()) return;
+        ev.preventDefault();
+        const p = castPoint(ev);
+        if (!p) return;
+        wheelAcc += ev.deltaY;
+        wheelPoint = p;
+        if (!wheelTimer) wheelTimer = setTimeout(flushWheel, 80);
+      },
+      { passive: false }
+    );
+
+    // 键盘：先点画面让隐藏输入框拿到焦点，再转发到手机
+    keys.addEventListener('keydown', (ev) => {
+      if (!castControlOn()) return;
+      if (ev.isComposing) return;
+      const combo = ev.ctrlKey || ev.metaKey || ev.altKey;
+      if (combo) {
+        const name = (ev.key || '').toUpperCase();
+        if (/^[A-Z0-9]$/.test(name)) {
+          const mods = [];
+          if (ev.ctrlKey) mods.push('CTRL');
+          if (ev.altKey) mods.push('ALT');
+          if (ev.metaKey) mods.push('META');
+          if (ev.shiftKey) mods.push('SHIFT');
+          ev.preventDefault();
+          castSend('/api/device/key', { keys: mods.concat(name) });
+        }
+        return;
+      }
+      const mapped = CAST_KEYS[ev.key];
+      if (mapped) {
+        ev.preventDefault();
+        castSend('/api/device/key', { key: mapped });
+      }
+    });
+
+    // 普通字符（含输入法上屏的中文）走 input 事件，发完清空
+    keys.addEventListener('input', () => {
+      const text = keys.value;
+      keys.value = '';
+      if (!text || !castControlOn()) return;
+      castSend('/api/device/text', { text });
+    });
+  }
+
+  // ---------- 操作录制（投屏操作 → adb shell 脚本 → 重放） ----------
+
+  function recLineEl(line) {
+    const el = document.createElement('div');
+    const isSleep = line.startsWith('sleep ');
+    const isNote = line.startsWith('#');
+    el.className = 'rec-line' + (isSleep ? ' rec-sleep' : isNote ? ' rec-note' : '');
+    el.textContent = isSleep || isNote ? line : 'adb shell ' + line;
+    return el;
+  }
+
+  function recAppend(lines) {
+    if (!lines || !lines.length) return;
+    const box = $('#recScript');
+    const stick = box.scrollHeight - box.scrollTop - box.clientHeight < 64;
+    lines.forEach((l) => box.appendChild(recLineEl(l)));
+    rec.rendered += lines.length;
+    if (stick) box.scrollTop = box.scrollHeight;
+    $('#recEmpty').hidden = rec.rendered > 0;
+  }
+
+  function recClearLocal() {
+    $('#recScript').innerHTML = '';
+    rec.rendered = 0;
+    rec.total = 0;
+    rec.steps = 0;
+    $('#recEmpty').hidden = false;
+    $('#recEmpty').textContent = '开始录制后，这里会实时出现对应的 adb shell 脚本；停止后可保存，下次一键重放。';
+  }
+
+  function recUpdateUI() {
+    const live = rec.recording;
+    $('#btnRecStart').disabled = live;
+    $('#btnRecStop').disabled = !live;
+    $('#btnRecSave').disabled = rec.rendered === 0;
+    $('#btnRecDownload').disabled = rec.rendered === 0;
+    $('#btnRecReplay').disabled = rec.rendered === 0 || rec.replaying;
+    const st = $('#recState');
+    if (live) st.textContent = `录制中 · ${rec.steps} 步`;
+    else if (rec.rendered) st.textContent = `已停止 · ${rec.steps} 步`;
+    else st.textContent = '未录制';
+    st.classList.toggle('rec-live', live && !rec.replaying);
+  }
+
+  async function recSync() {
+    if (!state.current) return;
+    try {
+      const data = await api('/api/record/state?since=' + rec.rendered);
+      if ((data.total || 0) < rec.rendered) recClearLocal(); // 服务端被清空过
+      rec.recording = !!data.recording;
+      rec.steps = data.steps || 0;
+      rec.total = data.total || 0;
+      recAppend(data.lines);
+      recUpdateUI();
+    } catch (e) {
+      /* 轮询失败静默，下次再试 */
+    }
+  }
+
+  function recStartPoll() {
+    if (rec.timer) return;
+    rec.timer = setInterval(recSync, 600);
+  }
+
+  function recStopPoll() {
+    if (!rec.timer) return;
+    clearInterval(rec.timer);
+    rec.timer = 0;
+  }
+
+  async function recStart() {
+    if (!state.current) {
+      toast('先连接手机', 'err');
+      return;
+    }
+    try {
+      const r = await postJSON('/api/record/start', {});
+      recClearLocal();
+      rec.recording = true;
+      recUpdateUI();
+      recStartPoll();
+      toast(`开始录制 · 分辨率 ${r.w}x${r.h}`, 'ok');
+    } catch (e) {
+      toast('开始录制失败：' + e.message, 'err');
+    }
+  }
+
+  async function recStop() {
+    try {
+      await postJSON('/api/record/stop', {});
+      rec.recording = false;
+      recUpdateUI();
+      await recSync();
+      toast(`录制已停止，共 ${rec.steps} 步`, 'ok');
+    } catch (e) {
+      toast('停止录制失败：' + e.message, 'err');
+    }
+  }
+
+  async function recReset() {
+    try {
+      await postJSON('/api/record/reset', {});
+      recClearLocal();
+      rec.recording = false;
+      recUpdateUI();
+    } catch (e) {
+      toast('清空失败：' + e.message, 'err');
+    }
+  }
+
+  async function recSave() {
+    const def = 'record-' + new Date().toISOString().slice(0, 19).replace(/[-:T]/g, '').slice(0, 14);
+    const name = prompt('保存为脚本名（可用英文/数字/下划线）', def);
+    if (!name) return;
+    try {
+      const r = await postJSON('/api/record/save', { name });
+      toast(`已保存为 ${r.name}.sh`, 'ok');
+      loadRecFiles();
+    } catch (e) {
+      toast('保存失败：' + e.message, 'err');
+    }
+  }
+
+  async function recReplay(payload) {
+    if (rec.replaying) return;
+    rec.replaying = true;
+    recUpdateUI();
+    const stateEl = $('#recState');
+    try {
+      await streamNDJSON(
+        '/api/record/replay',
+        { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload || {}) },
+        (ev) => {
+          if (ev.type === 'start') stateEl.textContent = `重放中 0/${ev.total}`;
+          else if (ev.type === 'progress') stateEl.textContent = `重放中 ${ev.done}/${ev.total}`;
+          else if (ev.type === 'list') { /* ignore */ }
+          else if (ev.type === 'error') toast('重放中断：' + ev.message, 'err');
+          else if (ev.type === 'done') toast(`重放完成：${ev.result.steps} 步`, 'ok');
+        }
+      );
+    } catch (e) {
+      if (e.name !== 'AbortError') toast('重放失败：' + e.message, 'err');
+    } finally {
+      rec.replaying = false;
+      recUpdateUI();
+      recSync();
+    }
+  }
+
+  async function loadRecFiles() {
+    const box = $('#recFiles');
+    try {
+      const data = await api('/api/record/files');
+      if (!data.files || !data.files.length) {
+        box.innerHTML = '<p class="empty">还没有保存的脚本</p>';
+        return;
+      }
+      box.innerHTML = data.files
+        .map(
+          (f) => `<div class="rec-file" data-name="${esc(f.name)}">
+            <div class="rec-file-main">
+              <span class="rec-file-name" title="${esc(f.name)}">${esc(f.name)}</span>
+              <span class="muted">${f.steps} 步 · ${esc(f.mtime)}</span>
+            </div>
+            <div class="rec-file-acts">
+              <button class="btn ghost sm" data-act="play">重放</button>
+              <button class="btn ghost sm" data-act="get">下载</button>
+              <button class="btn ghost sm" data-act="del">删除</button>
+            </div>
+          </div>`
+        )
+        .join('');
+    } catch (e) {
+      box.textContent = '读取脚本列表失败：' + e.message;
+    }
+  }
+
+  function initRecordUI() {
+    $('#btnRecStart').onclick = recStart;
+    $('#btnRecStop').onclick = recStop;
+    $('#btnRecClear').onclick = recReset;
+    $('#btnRecSave').onclick = recSave;
+    $('#btnRecReplay').onclick = () => recReplay({});
+    $('#btnRecDownload').onclick = () => {
+      location.href = '/api/record/script?download=1';
+    };
+    $('#recFiles').addEventListener('click', async (ev) => {
+      const btn = ev.target.closest('button[data-act]');
+      if (!btn) return;
+      const row = btn.closest('.rec-file');
+      const name = row && row.dataset.name;
+      if (!name) return;
+      if (btn.dataset.act === 'play') recReplay({ file: name });
+      else if (btn.dataset.act === 'get') location.href = '/api/record/script?download=1&file=' + encodeURIComponent(name);
+      else if (btn.dataset.act === 'del') {
+        if (!confirm(`删除脚本 ${name}.sh？`)) return;
+        try {
+          await postJSON('/api/record/delete', { name });
+          toast('已删除 ' + name, 'ok');
+          loadRecFiles();
+        } catch (e) {
+          toast('删除失败：' + e.message, 'err');
+        }
+      }
+    });
+    recUpdateUI();
   }
 
   function castScreenshot() {

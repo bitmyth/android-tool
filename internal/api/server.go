@@ -35,6 +35,11 @@ type Server struct {
 	// screenSem 保证同一时刻只有一路投屏在截屏
 	screenSem chan struct{}
 
+	// rec 记录投屏操作，供保存与重放
+	rec *recorder
+	// replaySem 保证同一时刻只有一路脚本在重放
+	replaySem chan struct{}
+
 	mu       sync.Mutex
 	smsBox   string
 	smsCache []adb.Message
@@ -52,6 +57,8 @@ func New(a *adb.ADB, cfg Config) *Server {
 		cfg:       cfg,
 		thumbSem:  make(chan struct{}, 4),
 		screenSem: make(chan struct{}, 1),
+		rec:       &recorder{},
+		replaySem: make(chan struct{}, 1),
 		mux:       http.NewServeMux(),
 	}
 	s.routes()
@@ -84,6 +91,20 @@ func (s *Server) routes() {
 	m.HandleFunc("POST /api/device/connect", s.handleConnect)
 	m.HandleFunc("POST /api/device/disconnect", s.handleDisconnect)
 	m.HandleFunc("POST /api/device/key", s.handleKey)
+	m.HandleFunc("POST /api/device/tap", s.handleTap)
+	m.HandleFunc("POST /api/device/swipe", s.handleSwipe)
+	m.HandleFunc("POST /api/device/scroll", s.handleScroll)
+	m.HandleFunc("POST /api/device/text", s.handleText)
+
+	m.HandleFunc("POST /api/record/start", s.handleRecordStart)
+	m.HandleFunc("POST /api/record/stop", s.handleRecordStop)
+	m.HandleFunc("POST /api/record/reset", s.handleRecordReset)
+	m.HandleFunc("GET /api/record/state", s.handleRecordState)
+	m.HandleFunc("GET /api/record/script", s.handleRecordScript)
+	m.HandleFunc("POST /api/record/save", s.handleRecordSave)
+	m.HandleFunc("GET /api/record/files", s.handleRecordFiles)
+	m.HandleFunc("POST /api/record/delete", s.handleRecordDelete)
+	m.HandleFunc("POST /api/record/replay", s.handleRecordReplay)
 
 	m.HandleFunc("GET /api/sms/list", s.handleSMSList)
 	m.HandleFunc("GET /api/sms/threads", s.handleSMSThreads)

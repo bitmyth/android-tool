@@ -20,7 +20,7 @@ Frontend code (`web/static`) is kept completely separate from the Go code and is
 | Files | Browse phone storage with breadcrumbs, download straight through the browser, upload / drag-and-drop push, create folders, delete, batch pull |
 | Apps | Third-party / system / all package lists; app details (version name and code, minSdk/targetSdk, ABI, splits, signing scheme, installer, UID, install and update times, APK path and size, dataDir, running state, granted permissions); launch or force-stop an app; export APK, uninstall, install a local APK with live `adb install` output |
 | Logs | Raw device logcat: six buffers (main / system / crash / events / radio / all; the kernel ring buffer needs root and is greyed out when unavailable), level filter (verbose through fatal), tag filter, client-side keyword filter, live streaming with pause/resume, auto-scroll, click a row to expand long messages, save as `.log`, clear a device buffer |
-| Screen | Live mirror of the phone screen (first a `screencap` frame so the page paints immediately, then a realtime `screenrecord` H.264 stream transcoded to JPEG by the local ffmpeg; falls back to `screencap` polling when ffmpeg is unavailable), selectable mode / width / fps, live fps counter, full-window zoom and save-screenshot |
+| Screen | Live mirror of the phone screen (first a `screencap` frame so the page paints immediately, then a realtime `screenrecord` H.264 stream transcoded to JPEG by the local ffmpeg; falls back to `screencap` polling when ffmpeg is unavailable), selectable mode / width / fps, live fps counter, full-window zoom and save-screenshot; drive the phone with mouse and keyboard — click = tap, drag = swipe, wheel = scroll, right click = back, middle click = home, typing = key events and ASCII text; the recorder panel on the right turns every action into an `adb shell` script in real time (adding `sleep` lines to keep the original rhythm), which can be saved under `data/recordings/`, downloaded as `.sh`, and replayed later |
 | Collect | One click archives system info, all SMS (JSON + CSV), photo manifest, app list, file tree and a summary report into a local folder |
 | Devices | Switch between devices, connect over Wi-Fi debugging (`adb connect`), disconnect, send Home/Back/Power key events |
 
@@ -59,16 +59,19 @@ On the phone: Settings → Developer options → enable **USB debugging**, then 
 │   │   ├── fs.go            # directory listing, file tree, create/remove
 │   │   ├── apps.go          # package list, install, uninstall
 │   │   ├── apps_detail.go   # app details, launch, force-stop
-│   │   └── logcat.go        # logcat parsing, live stream scanning, buffer discovery
+│   │   ├── logcat.go        # logcat parsing, live stream scanning, buffer discovery
+│   │   └── input.go         # screen size cache, normalized coords, `input` command wrappers
 │   ├── api/                 # HTTP layer (server.go routes / handlers.go logic)
 │   │   ├── screen.go        # live screen mirror (MJPEG stream, screenrecord+ffmpeg, polling fallback)
-│   │   └── logcat.go        # logcat streaming, snapshot, buffer discovery and clearing
+│   │   ├── logcat.go        # logcat streaming, snapshot, buffer discovery and clearing
+│   │   ├── input.go         # phone control from the mirror page: tap/swipe/scroll/key/chord/text
+│   │   └── record.go        # action recorder: script rendering, save, list, replay (whitelist)
 │   └── thumb/               # stdlib-only thumbnail generator + disk cache
 ├── web/
 │   ├── embed.go             # //go:embed all:static
 │   └── static/              # frontend: index.html + style.css + app.js (no build step)
 ├── demo.jpg                 # UI screenshot used by the READMEs
-└── data/                    # created at runtime: cache/ export/ pulls/ tmp/
+└── data/                    # created at runtime: cache/ export/ pulls/ recordings/ tmp/
 ```
 
 ## API overview
@@ -78,7 +81,18 @@ On the phone: Settings → Developer options → enable **USB debugging**, then 
 | GET | `/api/state` | adb status, device list, current device, data dir |
 | POST | `/api/device/select` | select a device `{serial}` |
 | POST | `/api/device/connect` `/disconnect` | Wi-Fi debugging connect/disconnect `{address}` |
-| POST | `/api/device/key` | send a key event `{key: HOME\|BACK\|POWER...}` |
+| POST | `/api/device/key` | send a key event `{key: HOME\|BACK\|POWER...}` or a chord `{keys: ["CTRL","A"]}` (1–4 codes/aliases) |
+| POST | `/api/device/tap` | tap `{nx, ny, fw, fh}` — 0–1 normalized coords, `fw/fh` are the frame pixel size |
+| POST | `/api/device/swipe` | swipe `{nx1, ny1, nx2, ny2, fw, fh, duration}` (ms, clamped 30–5000) |
+| POST | `/api/device/scroll` | wheel `{nx, ny, fw, fh, delta, distance}` — scrolls `distance/2` screen around `(nx,ny)`, `delta>0` means down |
+| POST | `/api/device/text` | type text `{text}` (ASCII only; use the phone IME for non-ASCII) |
+| POST | `/api/record/start` `/stop` `/reset` | start / stop / clear the action recorder |
+| GET | `/api/record/state` | recording state plus script lines `?since=N` (polled every 600ms) |
+| GET | `/api/record/script` | export the script `?download=1`, or read a saved one `?file=name&download=1` |
+| POST | `/api/record/save` | save `{name}` → `data/recordings/<name>.sh` |
+| GET | `/api/record/files` | saved scripts (steps / seconds / modified time) |
+| POST | `/api/record/delete` | delete `{name}` |
+| POST | `/api/record/replay` | replay `{file}` / `{lines[]}` / empty body (current recording), NDJSON progress stream |
 | GET | `/api/device/info` | system information |
 | GET | `/api/device/screenshot` | screenshot (PNG) |
 | GET | `/api/sms/list` | paginated messages `?box=all\|inbox\|sent&q=&offset=&limit=` |

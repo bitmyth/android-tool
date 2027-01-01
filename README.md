@@ -20,7 +20,7 @@
 | 文件 | 浏览手机存储、面包屑导航、下载（浏览器直下）、上传/拖拽推送、新建目录、删除、批量拉取到电脑 |
 | 应用 | 第三方/系统/全部应用列表、应用详情（版本名/版本号/minSdk/targetSdk/ABI/Split/签名方案/安装来源/UID/安装与更新时间/APK 路径与大小/dataDir/运行状态/权限授予情况）、一键启动或强制停止应用、导出 APK、卸载、安装本地 APK（实时安装日志） |
 | 日志 | 手机底层 logcat：主日志 / 系统 / 崩溃 / 事件 / 通信 / 全部六种缓冲区（内核缓冲需 root，不可用时按钮置灰）、按级别过滤（含调试到仅致命）、按标签过滤、关键词本地过滤、实时流式刷新 + 暂停/继续、自动滚动、点击单行展开长消息、保存为 .log、清空设备缓冲区 |
-| 屏幕 | 实时投屏：把手机画面持续显示在网页里（先截一帧立即出图，再切到 `screenrecord` H.264 + 本机 ffmpeg 转 JPEG 的实时流；本机没有 ffmpeg 时自动降级为 `screencap` 轮询），可选模式/宽度/帧率、实时帧率统计、一键全屏放大、截图保存 |
+| 屏幕 | 实时投屏：把手机画面持续显示在网页里（先截一帧立即出图，再切到 `screenrecord` H.264 + 本机 ffmpeg 转 JPEG 的实时流；本机没有 ffmpeg 时自动降级为 `screencap` 轮询），可选模式/宽度/帧率、实时帧率统计、一键全屏放大、截图保存；可直接用鼠标键盘操作手机——点击=触摸、拖拽=滑动、滚轮=上下滑、右键=返回、中键=桌面、键盘=按键与 ASCII 文本输入；右侧「操作录制」面板把每个操作实时翻译成 `adb shell` 脚本（自动补 `sleep` 还原操作节奏），可保存到 `data/recordings/`、下载为 `.sh`、一键重放已存脚本 |
 | 一键采集 | 把系统信息、全部短信（JSON+CSV）、照片清单、应用清单、文件树、汇总报告一次性归档到本地目录 |
 | 设备 | 多设备切换、无线调试连接（`adb connect`）、断开、发送 Home/Back/Power 等按键 |
 
@@ -59,16 +59,19 @@ go build -o bin/android-tool .
 │   │   ├── fs.go            # 目录浏览、文件树、增删
 │   │   ├── apps.go          # 应用列表、安装、卸载
 │   │   ├── apps_detail.go   # 应用详情解析、启动、停止
-│   │   └── logcat.go        # logcat 输出解析、实时流扫描、缓冲区枚举
+│   │   ├── logcat.go        # logcat 输出解析、实时流扫描、缓冲区枚举
+│   │   └── input.go         # 屏幕尺寸缓存、归一化坐标换算、input 命令封装
 │   ├── api/                 # HTTP 接口层（server.go 路由 / handlers.go 业务）
 │   │   ├── screen.go        # 实时投屏（MJPEG 推流、screenrecord+ffmpeg 转码、轮询兜底）
-│   │   └── logcat.go        # logcat 实时日志流、快照、缓冲区枚举与清空
+│   │   ├── logcat.go        # logcat 实时日志流、快照、缓冲区枚举与清空
+│   │   ├── input.go         # 投屏页操作手机：点击/滑动/滚轮/按键/组合键/文本（归一化坐标）
+│   │   └── record.go        # 操作录制：脚本生成、保存、列表、重放（命令白名单校验）
 │   └── thumb/               # 纯标准库缩略图生成 + 磁盘缓存
 ├── web/
 │   ├── embed.go             # //go:embed all:static
 │   └── static/              # 前端：index.html + style.css + app.js（零构建）
 ├── demo.jpg                 # 界面截图（README 用）
-└── data/                    # 运行时生成：cache/ export/ pulls/ tmp/
+└── data/                    # 运行时生成：cache/ export/ pulls/ recordings/ tmp/
 ```
 
 ## 接口一览
@@ -78,7 +81,18 @@ go build -o bin/android-tool .
 | GET | `/api/state` | adb 状态、设备列表、当前设备、数据目录 |
 | POST | `/api/device/select` | 选择设备 `{serial}` |
 | POST | `/api/device/connect` `/disconnect` | 无线调试连接/断开 `{address}` |
-| POST | `/api/device/key` | 发送按键 `{key: HOME\|BACK\|POWER...}` |
+| POST | `/api/device/key` | 发送按键 `{key: HOME\|BACK\|POWER...}` 或组合键 `{keys: ["CTRL","A"]}`（1–4 个键码/别名） |
+| POST | `/api/device/tap` | 点击 `{nx, ny, fw, fh}`，坐标是 0–1 归一化值，`fw/fh` 是画布帧像素尺寸 |
+| POST | `/api/device/swipe` | 滑动 `{nx1, ny1, nx2, ny2, fw, fh, duration}`，`duration` 毫秒（夹 30–5000） |
+| POST | `/api/device/scroll` | 滚轮 `{nx, ny, fw, fh, delta, distance}`，以 `(nx,ny)` 为中心上下各滑 `distance/2` 屏高，`delta>0` 向下 |
+| POST | `/api/device/text` | 输入文本 `{text}`（仅 ASCII；中文/表情请用手机输入法） |
+| POST | `/api/record/start` `/stop` `/reset` | 开始 / 停止 / 清空操作录制 |
+| GET | `/api/record/state` | 录制状态与脚本增量行 `?since=N`（前端 600ms 轮询） |
+| GET | `/api/record/script` | 导出脚本 `?download=1`，或读取已存脚本 `?file=name&download=1` |
+| POST | `/api/record/save` | 保存脚本 `{name}` → `data/recordings/<name>.sh` |
+| GET | `/api/record/files` | 已保存脚本列表（步数 / 时长 / 修改时间） |
+| POST | `/api/record/delete` | 删除脚本 `{name}` |
+| POST | `/api/record/replay` | 重放 `{file}` / `{lines[]}` / 空对象（重放当前录制），NDJSON 进度流 |
 | GET | `/api/device/info` | 系统信息 |
 | GET | `/api/device/screenshot` | 截屏（PNG） |
 | GET | `/api/sms/list` | 短信分页 `?box=all\|inbox\|sent&q=&offset=&limit=` |

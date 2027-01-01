@@ -301,16 +301,44 @@
               <option value="10">10 fps</option>
             </select>
           </label>
+          <label class="cast-field cast-switch" title="打开后可以直接用鼠标点击、拖拽、滚动和敲键盘操作手机">
+            <input type="checkbox" id="castControl" checked /> 鼠标键盘控制
+          </label>
           <span class="spacer"></span>
           <span class="cast-status muted" id="castStatus">未开始</span>
         </div>
 
-        <div class="panel cast-panel">
-          <div class="cast-stage" id="castStage">
-            <canvas id="castCanvas"></canvas>
-            <div class="cast-placeholder" id="castPlaceholder">点击右上角「开始投屏」查看手机画面</div>
+        <div class="cast-body">
+          <div class="panel cast-panel">
+            <div class="cast-stage" id="castStage">
+              <canvas id="castCanvas" tabindex="0"></canvas>
+              <textarea id="castKeys" class="cast-keys" autocomplete="off" autocapitalize="off" spellcheck="false" aria-label="输入到手机"></textarea>
+              <div class="cast-placeholder" id="castPlaceholder">点击右上角「开始投屏」查看手机画面</div>
+            </div>
+            <div class="cast-hint muted" id="castHint">点击=触摸 · 拖拽=滑动 · 滚轮=上下滑 · 右键=返回 · 中键=桌面 · 键盘=输入英文数字（先点一下画面，中文用手机输入法）· Esc=返回</div>
+            <div class="cast-foot muted" id="castFoot"></div>
           </div>
-          <div class="cast-foot muted" id="castFoot"></div>
+
+          <aside class="panel rec-panel">
+            <div class="rec-head">
+              <b>操作录制</b>
+              <span class="rec-state muted" id="recState">未录制</span>
+            </div>
+            <div class="rec-actions">
+              <button class="btn primary sm" id="btnRecStart">开始录制</button>
+              <button class="btn ghost sm" id="btnRecStop" disabled>停止</button>
+              <button class="btn ghost sm" id="btnRecSave" disabled>保存</button>
+              <button class="btn ghost sm" id="btnRecClear">清空</button>
+            </div>
+            <pre class="rec-script" id="recScript"></pre>
+            <p class="rec-empty muted" id="recEmpty">开始录制后，这里会实时出现对应的 adb shell 脚本；停止后可保存，下次一键重放。</p>
+            <div class="rec-actions">
+              <button class="btn ghost sm" id="btnRecReplay" disabled>重放当前</button>
+              <button class="btn ghost sm" id="btnRecDownload" disabled>下载 .sh</button>
+            </div>
+            <div class="rec-sub muted">已保存脚本</div>
+            <div class="rec-files" id="recFiles"><p class="empty">还没有保存的脚本</p></div>
+          </aside>
         </div>
       </section>
     </div>

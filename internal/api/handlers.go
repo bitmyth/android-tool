@@ -159,32 +159,6 @@ func (s *Server) handleDisconnect(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, map[string]any{"message": msg})
 }
 
-var allowedKeys = map[string]string{
-	"HOME": "KEYCODE_HOME", "BACK": "KEYCODE_BACK", "MENU": "KEYCODE_MENU",
-	"POWER": "KEYCODE_POWER", "VOLUME_UP": "KEYCODE_VOLUME_UP", "VOLUME_DOWN": "KEYCODE_VOLUME_DOWN",
-	"WAKEUP": "KEYCODE_WAKEUP", "SLEEP": "KEYCODE_SLEEP", "APP_SWITCH": "KEYCODE_APP_SWITCH",
-}
-
-func (s *Server) handleKey(w http.ResponseWriter, r *http.Request) {
-	var req struct {
-		Key string `json:"key"`
-	}
-	if err := readJSON(r, &req); err != nil {
-		writeErr(w, http.StatusBadRequest, "参数错误")
-		return
-	}
-	code, ok := allowedKeys[strings.ToUpper(req.Key)]
-	if !ok {
-		writeErr(w, http.StatusBadRequest, "不支持的按键")
-		return
-	}
-	if _, err := s.adb.Shell(r.Context(), "input keyevent "+code); err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	writeJSON(w, map[string]any{"ok": true})
-}
-
 // ---------- 系统信息 ----------
 
 func (s *Server) handleInfo(w http.ResponseWriter, r *http.Request) {
