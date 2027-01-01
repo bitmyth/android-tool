@@ -273,17 +273,20 @@
     const p = info.propMap || {};
     const brand = p['ro.product.brand'] || '';
     const model = p['ro.product.marketname'] || p['ro.product.model'] || '';
+    // 品牌名常常已经包含在机型里（Xiaomi / Xiaomi 14 Ultra），避免重复拼接
+    const title = !brand || model.toLowerCase().startsWith(brand.toLowerCase()) ? model : `${brand} ${model}`;
     const android = p['ro.build.version.release'] || '?';
     const sdk = p['ro.build.version.sdk'] || '';
     const b = info.battery || {};
     const mem = info.memory || {};
     const storage = (info.storage || []).find((s) => s.mount.includes('/data')) || (info.storage || [])[0] || {};
+    const storageLabel = (storage.mount || '').replace(/^\/data\/user\/0$/, '内部存储 /data');
     const memUsedPct = mem.totalKb ? Math.round((mem.usedKb / mem.totalKb) * 100) : 0;
 
     const cards = [
       {
         label: '设备',
-        value: `${brand} ${model}`.trim() || info.serial,
+        value: title.trim() || info.serial,
         sub: `Android ${android}（API ${sdk}）· 序列号 ${esc(info.serial)}`,
         wide: true,
       },
@@ -295,7 +298,7 @@
       {
         label: '存储占用',
         value: storage.totalKb ? `${fmtBytes(storage.usedKb * 1024)} / ${fmtBytes(storage.totalKb * 1024)}` : '—',
-        sub: storage.mount ? `${esc(storage.mount)} · 已用 ${storage.usePercent || 0}%` : '',
+        sub: storage.mount ? `${esc(storageLabel)} · 已用 ${storage.usePercent || 0}%` : '',
         bar: storage.usePercent || 0,
       },
       {

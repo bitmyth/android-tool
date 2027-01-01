@@ -1,0 +1,126 @@
+# Android Toolbox
+
+**English** · [简体中文](README.md)
+
+A small local tool written in Go with a hand-rolled frontend. Through `adb` it lets you **collect, browse, pull, push and install** everything on an Android phone — all from the browser.
+
+Frontend code (`web/static`) is kept completely separate from the Go code and is compiled into the binary with Go's `embed` package, so the result is **one self-contained file with no runtime assets** (the system only needs `adb` on `PATH`).
+
+![Android Toolbox UI: device overview](demo.jpg)
+
+*The overview page connected to a Xiaomi 14 Ultra (Android 16): model, battery, storage, memory, screen, uptime and system properties at a glance.*
+
+## Features
+
+| Module | What it does |
+| --- | --- |
+| Overview | Device model, Android version, all system properties, battery (level/temperature/voltage/charging state), storage usage, memory, screen size and density, uptime, CPU cores; one-click screenshot of whatever is on the phone screen |
+| SMS | Read every message (inbox / sent / all), search by number or content, export to CSV (Excel-friendly, with BOM) or JSON |
+| Photos | Scan every image under DCIM, Pictures, Screenshots and Download; server-side thumbnail generation with disk cache; filter by album, full-screen preview, batch pull to the computer (original folder structure preserved) |
+| Files | Browse phone storage with breadcrumbs, download straight through the browser, upload / drag-and-drop push, create folders, delete, batch pull |
+| Apps | Third-party / system / all package lists (with version code and APK path), export APK, uninstall, install a local APK with live `adb install` output |
+| Collect | One click archives system info, all SMS (JSON + CSV), photo manifest, app list, file tree and a summary report into a local folder |
+| Devices | Switch between devices, connect over Wi-Fi debugging (`adb connect`), disconnect, send Home/Back/Power key events |
+
+## Quick start
+
+```bash
+# Requires Go 1.22+ and Android platform-tools (adb)
+go build -o bin/android-tool .
+./bin/android-tool
+```
+
+It listens on `127.0.0.1:8765` by default and opens the browser; the data directory is `./data` (caches, exports and pulled files live there).
+
+Flags:
+
+```bash
+./bin/android-tool -addr 127.0.0.1:8765   # listen address (localhost only by default — see Security)
+./bin/android-tool -adb /path/to/adb      # explicit adb path
+./bin/android-tool -data ./data           # data directory
+./bin/android-tool -open=false            # do not open the browser
+```
+
+On the phone: Settings → Developer options → enable **USB debugging**, then accept the "Allow USB debugging?" dialog. For wireless debugging, run `adb tcpip 5555` once over USB, then use the "无线连接 / Wi-Fi connect" button in the top-right corner with `PHONE_IP:5555`.
+
+## Project layout
+
+```
+.
+├── main.go                  # entry point: flags, data dirs, graceful shutdown
+├── internal/
+│   ├── adb/
+│   │   ├── client.go        # adb wrapper, device discovery, push/pull, concurrency limit
+│   │   ├── info.go          # system props / battery / storage / memory / screenshot
+│   │   ├── sms.go           # content query parser, thread grouping, CSV export
+│   │   ├── media.go         # photo scan and index cache
+│   │   ├── fs.go            # directory listing, file tree, create/remove
+│   │   └── apps.go          # package list, install, uninstall
+│   ├── api/                 # HTTP layer (server.go routes / handlers.go logic)
+│   └── thumb/               # stdlib-only thumbnail generator + disk cache
+├── web/
+│   ├── embed.go             # //go:embed all:static
+│   └── static/              # frontend: index.html + style.css + app.js (no build step)
+├── demo.jpg                 # UI screenshot used by the READMEs
+└── data/                    # created at runtime: cache/ export/ pulls/ tmp/
+```
+
+## API overview
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| GET | `/api/state` | adb status, device list, current device, data dir |
+| POST | `/api/device/select` | select a device `{serial}` |
+| POST | `/api/device/connect` `/disconnect` | Wi-Fi debugging connect/disconnect `{address}` |
+| POST | `/api/device/key` | send a key event `{key: HOME\|BACK\|POWER...}` |
+| GET | `/api/device/info` | system information |
+| GET | `/api/device/screenshot` | screenshot (PNG) |
+| GET | `/api/sms/list` | paginated messages `?box=all\|inbox\|sent&q=&offset=&limit=` |
+| GET | `/api/sms/threads` | conversations grouped by phone number |
+| GET | `/api/sms/export` | export `?format=csv\|json` |
+| GET | `/api/media/photos` | photo list `?bucket=&offset=&limit=&refresh=1` |
+| GET | `/api/media/thumb` | thumbnail `?path=&w=&v=` (cached server-side) |
+| GET | `/api/media/raw` | original file `?path=&download=1` |
+| POST | `/api/media/pull` | batch pull `{paths[]\|all,bucket,dest}` → NDJSON progress stream |
+| GET | `/api/fs/list` | directory contents `?path=/sdcard` |
+| GET | `/api/fs/download` | download a file `?path=` |
+| POST | `/api/fs/upload` | push files (multipart: `path` + `files`) |
+| POST | `/api/fs/mkdir` `/remove` `/pull` | create folder / delete / pull to computer |
+| GET | `/api/apps` | package list `?filter=third\|system\|all&q=` |
+| POST | `/api/apps/install` | install an APK (multipart `apk`) → live NDJSON log |
+| POST | `/api/apps/uninstall` | uninstall `{package, keepData}` |
+| POST | `/api/collect` | one-click collection `{includePhotos}` → NDJSON progress stream |
+| POST | `/api/system/reveal` | reveal the export folder in Finder / Explorer |
+
+Long-running operations (pull, install, collect) stream progress as **NDJSON** and the frontend reads it line by line. Closing the dialog aborts the `fetch`; the server sees the cancelled context and kills the corresponding `adb` process immediately.
+
+## A note on SMS permissions
+
+Messages are read with `adb shell content query --uri content://sms`, i.e. through the SMS ContentProvider:
+
+- Most debuggable devices/ROMs (MIUI, ColorOS, …) allow this directly — measured on a Xiaomi 14 Ultra / Android 16, all 1600+ messages were read;
+- A few systems answer `SecurityException: Permission Denial ... requires android.permission.READ_SMS`; those need `adb root` or a helper app holding the permission;
+- The error is surfaced verbatim in the UI instead of failing silently.
+
+## FAQ
+
+**"No device detected"**: check `adb devices` first. `unauthorized` means the dialog on the phone hasn't been accepted; `offline` usually means replug the cable or `adb kill-server`.
+
+**The phone shows up twice**: this happens when Wi-Fi debugging and USB are connected at the same time (serials look like `xxx (2)._adb-tls-connect._tcp`). The server picks the space-free serial automatically, and you can switch manually in the dropdown.
+
+**Thumbnails are slow**: thumbnails are produced by pulling the original image and downscaling it locally, which is much slower over Wi-Fi debugging than over USB. Generated thumbnails are cached in `data/cache/thumbs`, so the second view is instant.
+
+**Disk usage**: `data/pulls`, `data/export` and `data/cache/thumbs` grow with use — delete them freely, they are recreated on demand.
+
+## Development
+
+```bash
+make build      # build bin/android-tool (frontend is embedded)
+make run        # build and run
+make cross      # cross-compile single binaries for macOS (arm64/amd64), Windows, Linux
+go test ./...   # parser unit tests (SMS rows, df, getprop, ls, CSV escaping, …)
+```
+
+## Security
+
+The server binds to `127.0.0.1` on purpose: these endpoints amount to full control over the phone. Do not change it to `0.0.0.0` unless you really understand the risk.

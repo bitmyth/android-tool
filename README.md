@@ -1,8 +1,14 @@
 # Android 工具箱
 
+[English](README.en.md) · **简体中文**
+
 一个用 Go + 原生前端写的本地小工具：通过 `adb` 把 Android 手机里的东西**采集、浏览、拉取、推送、安装**，全部在浏览器里完成。
 
 前端代码（`web/static`）与 Go 代码完全分离，通过 Go 1.16+ 的 `embed` 在编译时打进二进制，最终产物是**单文件、零依赖**（只需系统里有 `adb`）。
+
+![Android 工具箱界面：设备概览页](demo.jpg)
+
+*概览页实拍：连接 Xiaomi 14 Ultra（Android 16），型号、电池、存储、内存、屏幕、运行时长与系统属性一览*
 
 ## 功能
 
@@ -55,6 +61,7 @@ go build -o bin/android-tool .
 ├── web/
 │   ├── embed.go             # //go:embed all:static
 │   └── static/              # 前端：index.html + style.css + app.js（零构建）
+├── demo.jpg                 # 界面截图（README 用）
 └── data/                    # 运行时生成：cache/ export/ pulls/ tmp/
 ```
 
@@ -91,7 +98,7 @@ go build -o bin/android-tool .
 
 这里走的是 `adb shell content query --uri content://sms`（读系统短信数据库的 ContentProvider）：
 
-- 大多数可调试的设备/ROM（含 MIUI、ColorOS 等）直接可读，本项目已在 Xiaomi 14 / Android 16 上实测读到全部 1600+ 条短信；
+- 大多数可调试的设备/ROM（含 MIUI、ColorOS 等）直接可读，本项目已在 Xiaomi 14 Ultra / Android 16 上实测读到全部 1600+ 条短信；
 - 少数系统会返回 `SecurityException: Permission Denial ... requires android.permission.READ_SMS`，此时需要 `adb root` 或改用有权限的辅助 App；
 - 页面会把这个错误原样显示出来，不会静默失败。
 
@@ -99,11 +106,20 @@ go build -o bin/android-tool .
 
 **页面提示「未检测到设备」**：先 `adb devices` 确认状态是 `device`；`unauthorized` 说明手机上还没点「允许」；`offline` 试试重新插拔或 `adb kill-server`。
 
-**插上手机但列表里是两台**：无线调试与 USB 同时连着一台手机时会这样（序列号形如 `xxx (2)._adb-tls-connect._tcp`），在左上角下拉里选任意一条即可。
+**插上手机但列表里是两台**：无线调试与 USB 同时连着一台手机时会这样（序列号形如 `xxx (2)._adb-tls-connect._tcp`），程序会自动挑无空格的那个，也可以在下拉里手动选。
 
 **缩略图加载慢**：缩略图是把原图拉到本地再缩放，无线调试（几十 MB/s 以下）会比 USB 慢很多；生成过的缩略图会缓存到 `data/cache/thumbs`，第二次打开是毫秒级。
 
 **占用空间**：`data/` 里 `pulls/`、`export/`、`cache/thumbs/` 会随使用增长，可直接删除，程序会自动重建。
+
+## 开发
+
+```bash
+make build      # 编译到 bin/android-tool（前端已内嵌）
+make run        # 编译并运行
+make cross      # 交叉编译 macOS(arm64/amd64)、Windows、Linux 单文件
+go test ./...   # 解析逻辑单测（短信行解析、df、getprop、ls、CSV 转义等）
+```
 
 ## 安全提示
 
