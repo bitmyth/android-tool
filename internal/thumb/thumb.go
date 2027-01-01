@@ -44,6 +44,11 @@ func (c *Cache) Put(key string, data []byte) {
 	_ = os.WriteFile(c.file(key), data, 0o644)
 }
 
+// Remove 删除某个 key 的缓存（照片被删除时清理缩略图）。
+func (c *Cache) Remove(key string) {
+	_ = os.Remove(c.file(key))
+}
+
 // Resize 把图片等比缩放到宽度 maxW 并编码为 JPEG。
 func Resize(src image.Image, maxW, quality int) ([]byte, error) {
 	b := src.Bounds()

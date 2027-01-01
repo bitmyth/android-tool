@@ -327,6 +327,15 @@ func (c *cmdReader) Close() error {
 	return err
 }
 
+// OpenHead 只读取远端文件的前 n 个字节（用于解析 EXIF，不必拉整张图）。
+func (a *ADB) OpenHead(ctx context.Context, remote string, n int64) (io.ReadCloser, error) {
+	if n <= 0 {
+		n = 1 << 20
+	}
+	cmd := fmt.Sprintf("head -c %d %s 2>/dev/null", n, shq(normalizeRemote(remote)))
+	return a.ExecOut(ctx, cmd)
+}
+
 // Push 把本地文件推送到设备。
 func (a *ADB) Push(ctx context.Context, local, remote string) (string, error) {
 	a.sem <- struct{}{}

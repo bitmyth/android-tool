@@ -81,6 +81,8 @@ func (s *Server) routes() {
 	m.HandleFunc("GET /api/media/thumb", s.handleThumb)
 	m.HandleFunc("GET /api/media/raw", s.handleRawMedia)
 	m.HandleFunc("POST /api/media/pull", s.handleMediaPull)
+	m.HandleFunc("GET /api/media/info", s.handleMediaInfo)
+	m.HandleFunc("POST /api/media/delete", s.handleMediaDelete)
 
 	m.HandleFunc("GET /api/fs/list", s.handleFSList)
 	m.HandleFunc("GET /api/fs/download", s.handleFSDownload)

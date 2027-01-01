@@ -149,7 +149,7 @@
     dataDir: '',
     loaded: {},
     sms: { box: 'all', q: '', offset: 0, total: 0, items: [] },
-    photos: { bucket: '', offset: 0, total: 0, items: [], selected: new Set(), retry: 0, force: false },
+    photos: { bucket: '', offset: 0, total: 0, allTotal: 0, items: [], selected: new Set(), retry: 0, force: false, info: new Map() },
     files: { path: '/sdcard', entries: [], selected: new Set() },
     apps: { filter: 'third', q: '' },
   };
@@ -455,21 +455,29 @@
         return;
       }
       state.photos.total = data.total;
+      state.photos.allTotal = data.allTotal;
       state.photos.items = reset ? data.items : state.photos.items.concat(data.items);
       state.photos.offset = state.photos.items.length;
       $('#photoSummary').textContent = `共 ${data.allTotal} 张照片 · 当前筛选 ${data.total} 张`;
       setBadge('badgePhotos', data.allTotal);
 
-      const sel = $('#photoBucket');
-      const cur = state.photos.bucket;
-      sel.innerHTML = `<option value="">全部相册（${data.allTotal}）</option>` +
-        (data.buckets || []).map((b) => `<option value="${esc(b.name)}">${esc(b.name)}（${b.count}）</option>`).join('');
-      sel.value = cur;
+      state.photos.buckets = data.buckets || [];
+      renderBucketSelect();
 
       renderPhotos();
     } catch (e) {
       $('#photoGrid').innerHTML = `<p class="empty">读取照片失败：${esc(e.message)}</p>`;
     }
+  }
+
+  function renderBucketSelect() {
+    const sel = $('#photoBucket');
+    const cur = state.photos.bucket;
+    sel.innerHTML = `<option value="">全部相册（${state.photos.allTotal}）</option>` +
+      state.photos.buckets
+        .map((b) => `<option value="${esc(b.name)}">${esc(b.name)}（${b.count}）</option>`)
+        .join('');
+    sel.value = cur;
   }
 
   function renderPhotos() {
@@ -535,6 +543,64 @@
       }
     });
     updatePhotoSelected();
+  });
+
+  // ---------- 删除照片 ----------
+  async function deletePhotos(paths) {
+    if (!paths.length) return toast('请先选择要删除的照片', 'err');
+    try {
+      const res = await postJSON('/api/media/delete', { paths });
+      const removed = res.removed || [];
+      const failed = res.failed || [];
+      if (removed.length) applyPhotoDeleted(removed);
+      if (failed.length) {
+        toast(`已删除 ${removed.length} 张，${failed.length} 张失败：${failed[0].error}`, 'err');
+      } else if (removed.length) {
+        toast(`已从手机删除 ${removed.length} 张照片`, 'ok');
+      }
+      return res;
+    } catch (e) {
+      toast('删除失败：' + e.message, 'err');
+    }
+  }
+
+  function applyPhotoDeleted(paths) {
+    const gone = new Set(paths);
+    const bucketHits = new Map();
+    state.photos.items.forEach((it) => {
+      if (gone.has(it.path)) bucketHits.set(it.Bucket || it.bucket, (bucketHits.get(it.Bucket || it.bucket) || 0) + 1);
+    });
+    paths.forEach((p) => {
+      state.photos.selected.delete(p);
+      state.photos.info.forEach((_, k) => { if (k.startsWith(p + '|')) state.photos.info.delete(k); });
+    });
+    state.photos.items = state.photos.items.filter((it) => !gone.has(it.path));
+    const n = paths.length;
+    state.photos.total = Math.max(0, state.photos.total - n);
+    state.photos.allTotal = Math.max(0, state.photos.allTotal - n);
+    state.photos.offset = state.photos.items.length;
+    setBadge('badgePhotos', state.photos.allTotal);
+    $('#photoSummary').textContent = `共 ${state.photos.allTotal} 张照片 · 当前筛选 ${state.photos.total} 张`;
+    state.photos.buckets = (state.photos.buckets || []).map((b) => {
+      const hit = bucketHits.get(b.name) || 0;
+      return hit ? { ...b, count: Math.max(0, b.count - hit) } : b;
+    });
+    renderBucketSelect();
+    $('#photoSelectAll').checked = false;
+    renderPhotos();
+
+    if ($('#lightbox').classList.contains('hidden')) return;
+    if (!state.photos.items.length) return closeLightbox();
+    if (LB.index >= state.photos.items.length) LB.index = state.photos.items.length - 1;
+    paintLightbox();
+  }
+
+  $('#btnPhotoDelete').addEventListener('click', () => {
+    if (!state.current) return toast('请先连接设备', 'err');
+    const paths = Array.from(state.photos.selected);
+    if (!paths.length) return toast('请先勾选要删除的照片', 'err');
+    if (!confirm(`确认从手机删除选中的 ${paths.length} 张照片？\n删除后不可恢复。`)) return;
+    deletePhotos(paths);
   });
 
   async function pullPhotos() {
@@ -609,6 +675,7 @@
     $('#lbName').textContent = `${it.name} · ${fmtBytes(it.size)} · ${fmtTime(it.mtime)}（${LB.index + 1}/${state.photos.items.length}）`;
     $('#lbDownload').href = url + '&download=1';
     lbReset(true);
+    if (isInfoOpen()) loadPhotoInfo();
   }
 
   function closeLightbox() {
@@ -760,11 +827,89 @@
     lbApply(true);
   });
 
+  // ---------- 照片详情面板 ----------
+  const isInfoOpen = () => !$('#lbInfo').classList.contains('hidden');
+
+  function setInfoOpen(open) {
+    $('#lightbox').classList.toggle('info-open', open);
+    $('#lbInfo').classList.toggle('hidden', !open);
+    $('#lbInfoBtn').classList.toggle('on', open);
+    lbReset(true); // 视口宽度变化，图片重新适应
+    if (open) loadPhotoInfo();
+  }
+
+  async function loadPhotoInfo() {
+    const it = state.photos.items[LB.index];
+    if (!it) return;
+    const key = it.path + '|' + it.mtime;
+    const cached = state.photos.info.get(key);
+    if (cached) return renderPhotoInfo(cached);
+
+    $('#lbInfoTitle').textContent = '照片信息';
+    $('#lbInfoBody').innerHTML = '<p class="lb-info-loading">正在读取照片信息（文件属性 / EXIF / 定位）…</p>';
+    try {
+      const data = await api('/api/media/info?path=' + encodeURIComponent(it.path));
+      if (state.photos.info.size > 60) state.photos.info.clear();
+      state.photos.info.set(key, data);
+      const cur = state.photos.items[LB.index];
+      if (!isInfoOpen() || !cur || cur.path !== it.path) return; // 已切走或已关闭
+      renderPhotoInfo(data);
+    } catch (e) {
+      $('#lbInfoBody').innerHTML = `<p class="empty">读取失败：${esc(e.message)}</p>`;
+    }
+  }
+
+  function renderPhotoInfo(d) {
+    const exifNote = d.exifOk ? `${d.tagCount} 项 EXIF` : '无 EXIF';
+    $('#lbInfoTitle').textContent = `${d.name} · ${exifNote}`;
+
+    const gps = d.gps
+      ? `<div class="lb-gps">
+           <div class="lb-gps-coord">${d.gps.latitude.toFixed(6)}, ${d.gps.longitude.toFixed(6)}</div>
+           <div class="lb-gps-links">
+             <a href="${esc(d.gps.amapUrl)}" target="_blank" rel="noopener">高德地图</a>
+             <a href="${esc(d.gps.osmUrl)}" target="_blank" rel="noopener">OpenStreetMap</a>
+             <a href="${esc(d.gps.googleUrl)}" target="_blank" rel="noopener">Google 地图</a>
+           </div>
+         </div>`
+      : '';
+
+    const sections = (d.sections || [])
+      .map(
+        (s) => `
+        <section class="lb-sec">
+          <h4>${esc(s.title)}</h4>
+          ${s.rows
+            .map((r) => `<div class="lb-row"><span class="lb-k">${esc(r.key)}</span><span class="lb-v">${esc(r.value)}</span></div>`)
+            .join('')}
+        </section>`
+      )
+      .join('');
+
+    $('#lbInfoBody').innerHTML = gps + sections;
+    $('#lbInfoBody').scrollTop = 0;
+  }
+
+  $('#lbInfoBtn').onclick = () => setInfoOpen(!isInfoOpen());
+  $('#lbInfoClose').onclick = () => setInfoOpen(false);
+
+  $('#lbDelete').onclick = () => {
+    const it = state.photos.items[LB.index];
+    if (!it) return;
+    if (!confirm(`确认从手机删除这张照片？\n${it.name}\n删除后不可恢复。`)) return;
+    deletePhotos([it.path]);
+  };
+
   document.addEventListener('keydown', (e) => {
     if ($('#lightbox').classList.contains('hidden')) return;
-    if (e.key === 'Escape') { closeLightbox(); return; }
+    if (e.key === 'Escape') {
+      if (isInfoOpen()) setInfoOpen(false);
+      else closeLightbox();
+      return;
+    }
     if (e.key === 'ArrowLeft') { $('#lbPrev').click(); return; }
     if (e.key === 'ArrowRight') { $('#lbNext').click(); return; }
+    if (e.key === 'i' || e.key === 'I') { setInfoOpen(!isInfoOpen()); return; }
     if (e.key === '+' || e.key === '=') { lbZoomTo(LB.scale * 1.4, 0, 0, false); e.preventDefault(); return; }
     if (e.key === '-' || e.key === '_') { lbZoomTo(LB.scale / 1.4, 0, 0, false); e.preventDefault(); return; }
     if (e.key === '0') { lbReset(false); }

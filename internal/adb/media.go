@@ -33,6 +33,21 @@ var imageExts = map[string]bool{
 	".bmp": true, ".heic": true, ".heif": true, ".dng": true,
 }
 
+// IsPhotoPath 判断路径是否位于照片扫描目录内且是图片文件。
+func IsPhotoPath(p string) bool {
+	// 先归一化，防止 /sdcard/DCIM/../../xxx 这类越权路径
+	p = path.Clean(strings.TrimSpace(p))
+	if !strings.HasPrefix(p, "/") || !imageExts[strings.ToLower(path.Ext(p))] {
+		return false
+	}
+	for _, root := range photoRoots {
+		if strings.HasPrefix(p, root+"/") {
+			return true
+		}
+	}
+	return false
+}
+
 // MediaStore 缓存照片列表，避免每次翻页都重新扫描手机。
 type MediaStore struct {
 	adb     *ADB
@@ -93,6 +108,38 @@ func (m *MediaStore) Cached() []MediaItem {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return m.items
+}
+
+// Item 在缓存中查找一张照片。
+func (m *MediaStore) Item(path string) (MediaItem, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, it := range m.items {
+		if it.Path == path {
+			return it, true
+		}
+	}
+	return MediaItem{}, false
+}
+
+// Forget 从缓存索引里移除已删除的照片，避免再出现在列表与统计中。
+func (m *MediaStore) Forget(paths []string) {
+	if len(paths) == 0 {
+		return
+	}
+	gone := make(map[string]bool, len(paths))
+	for _, p := range paths {
+		gone[p] = true
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	kept := m.items[:0]
+	for _, it := range m.items {
+		if !gone[it.Path] {
+			kept = append(kept, it)
+		}
+	}
+	m.items = kept
 }
 
 // scan 在手机上遍历目录并取文件大小与修改时间。

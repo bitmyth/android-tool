@@ -16,7 +16,7 @@
 | --- | --- |
 | 概览 | 设备型号、Android 版本、全部系统属性、电池（电量/温度/电压/充电状态）、存储占用、内存、屏幕分辨率与密度、运行时长、CPU 核心；一键截屏抓取手机当前画面 |
 | 短信 | 读取全部短信（收件箱/已发送/全部），按号码与内容搜索，导出 CSV（Excel 可直接打开，带 BOM）或 JSON |
-| 照片 | 扫描 DCIM、Pictures、Screenshots、Download 下的全部图片，服务端生成并缓存缩略图，按相册筛选、大图预览（自适应窗口，支持滚轮/双指缩放与拖拽移动）、批量拉取到电脑（保持原有目录结构） |
+| 照片 | 扫描 DCIM、Pictures、Screenshots、Download 下的全部图片，服务端生成并缓存缩略图，按相册筛选、大图预览（自适应窗口，支持滚轮/双指缩放与拖拽移动）、照片详情（尺寸/文件属性 + 完整 EXIF + GPS 拍摄地点与地图跳转）、单张或批量删除、批量拉取到电脑（保持原有目录结构） |
 | 文件 | 浏览手机存储、面包屑导航、下载（浏览器直下）、上传/拖拽推送、新建目录、删除、批量拉取到电脑 |
 | 应用 | 第三方/系统/全部应用列表（含版本号与 APK 路径）、导出 APK、卸载、安装本地 APK（实时安装日志） |
 | 一键采集 | 把系统信息、全部短信（JSON+CSV）、照片清单、应用清单、文件树、汇总报告一次性归档到本地目录 |
@@ -82,6 +82,8 @@ go build -o bin/android-tool .
 | GET | `/api/media/thumb` | 缩略图 `?path=&w=&v=`（服务端缓存） |
 | GET | `/api/media/raw` | 原图 `?path=&download=1` |
 | POST | `/api/media/pull` | 批量拉取 `{paths[]\|all,bucket,dest}` → NDJSON 进度流 |
+| GET | `/api/media/info` | 照片详情 `?path=`（文件属性、尺寸、全部 EXIF 标签、GPS 定位与地图链接） |
+| POST | `/api/media/delete` | 删除照片 `{paths[]}` → `{removed[],failed[]}`，仅允许照片目录下的图片 |
 | GET | `/api/fs/list` | 目录内容 `?path=/sdcard` |
 | GET | `/api/fs/download` | 下载文件 `?path=` |
 | POST | `/api/fs/upload` | 上传推送（multipart：`path` + `files`） |
