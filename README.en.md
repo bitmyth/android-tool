@@ -16,7 +16,7 @@ Frontend code (`web/static`) is kept completely separate from the Go code and is
 | --- | --- |
 | Overview | Device model, Android version, all system properties, battery (level/temperature/voltage/charging state), storage usage, memory, screen size and density, uptime, CPU cores; one-click screenshot of whatever is on the phone screen |
 | SMS | Read every message (inbox / sent / all), search by number or content, export to CSV (Excel-friendly, with BOM) or JSON |
-| Photos | Scan every image under DCIM, Pictures, Screenshots and Download; server-side thumbnail generation with disk cache; filter by album, full-screen preview with zoom and pan, full photo details (dimensions, file attributes, complete EXIF, GPS location with map links), delete one or many photos, batch pull to the computer (original folder structure preserved) |
+| Photos | Scan every image under DCIM, Pictures, Screenshots and Download; server-side thumbnail generation with disk cache; filter by album, full-screen preview with zoom and pan, full photo details (dimensions, file attributes, complete EXIF, GPS location with map links), drag-select with the mouse, delete one or many photos, batch pull to the computer (original folder structure preserved) |
 | Files | Browse phone storage with breadcrumbs, download straight through the browser, upload / drag-and-drop push, create folders, delete, batch pull |
 | Apps | Third-party / system / all package lists (with version code and APK path), export APK, uninstall, install a local APK with live `adb install` output |
 | Collect | One click archives system info, all SMS (JSON + CSV), photo manifest, app list, file tree and a summary report into a local folder |

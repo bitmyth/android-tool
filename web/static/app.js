@@ -492,7 +492,7 @@
         const selected = state.photos.selected.has(it.path);
         return `
         <div class="photo ${selected ? 'selected' : ''}" data-index="${i}">
-          <img loading="lazy" src="/api/media/thumb?path=${encodeURIComponent(it.path)}&w=320&v=${it.mtime}"
+          <img loading="lazy" draggable="false" src="/api/media/thumb?path=${encodeURIComponent(it.path)}&w=320&v=${it.mtime}"
                alt="${esc(it.name)}" onerror="this.parentElement.classList.add('broken');this.remove()" />
           <input type="checkbox" class="pick" ${selected ? 'checked' : ''} />
           <div class="ph-meta">${esc(it.name)} · ${fmtBytes(it.size)}</div>
@@ -510,6 +510,7 @@
   }
 
   $('#photoGrid').addEventListener('click', (e) => {
+    if (Date.now() < MARQ.suppressUntil) return;
     const card = e.target.closest('.photo');
     if (!card) return;
     const idx = Number(card.dataset.index);
@@ -544,6 +545,178 @@
     });
     updatePhotoSelected();
   });
+
+  // ---------- 鼠标框选 ----------
+  const MARQ = {
+    active: false, moved: false, additive: false,
+    x0: 0, y0: 0, lastX: 0, lastY: 0,
+    scroll0: 0, vy: 0, raf: 0, suppressUntil: 0, el: null,
+    base: new Set(), prev: new Set(), fromCard: false,
+  };
+
+  function marqOverlay() {
+    if (!MARQ.el) {
+      MARQ.el = document.createElement('div');
+      MARQ.el.className = 'marquee';
+      document.body.appendChild(MARQ.el);
+    }
+    return MARQ.el;
+  }
+
+  function marqRect() {
+    const scroller = $('.views');
+    const dy = scroller ? scroller.scrollTop - MARQ.scroll0 : 0;
+    const ax = MARQ.x0;
+    const ay = MARQ.y0 - dy;
+    return {
+      left: Math.min(ax, MARQ.lastX),
+      right: Math.max(ax, MARQ.lastX),
+      top: Math.min(ay, MARQ.lastY),
+      bottom: Math.max(ay, MARQ.lastY),
+    };
+  }
+
+  // 实时预览：命中框或已在起始选择集里的卡片都显示为选中
+  function marqPaint() {
+    const rect = marqRect();
+    const el = marqOverlay();
+    el.style.display = 'block';
+    el.style.left = `${rect.left}px`;
+    el.style.top = `${rect.top}px`;
+    el.style.width = `${Math.max(0, rect.right - rect.left)}px`;
+    el.style.height = `${Math.max(0, rect.bottom - rect.top)}px`;
+
+    $$('.photo').forEach((card) => {
+      const r = card.getBoundingClientRect();
+      const hit = r.right >= rect.left && r.left <= rect.right && r.bottom >= rect.top && r.top <= rect.bottom;
+      const it = state.photos.items[Number(card.dataset.index)];
+      const on = hit || !!(it && MARQ.base.has(it.path));
+      card.classList.toggle('selected', on);
+      const cb = $('.pick', card);
+      if (cb) cb.checked = on;
+    });
+  }
+
+  function marqStop() {
+    document.removeEventListener('mousemove', marqMove, true);
+    document.removeEventListener('mouseup', marqEnd, true);
+    document.removeEventListener('keydown', marqKey, true);
+    if (MARQ.raf) cancelAnimationFrame(MARQ.raf);
+    MARQ.raf = 0;
+    MARQ.vy = 0;
+    MARQ.active = false;
+    MARQ.moved = false;
+    $('#photoGrid').classList.remove('dragging');
+    if (MARQ.el) MARQ.el.style.display = 'none';
+  }
+
+  function marqMove(e) {
+    if (!MARQ.active) return;
+    MARQ.lastX = e.clientX;
+    MARQ.lastY = e.clientY;
+    if (!MARQ.moved && Math.hypot(e.clientX - MARQ.x0, e.clientY - MARQ.y0) > 4) {
+      MARQ.moved = true;
+      $('#photoGrid').classList.add('dragging');
+      if (!MARQ.additive && state.photos.selected.size) {
+        state.photos.selected.clear();
+        updatePhotoSelected();
+      }
+      marqPaint();
+    }
+    if (!MARQ.moved) return;
+    e.preventDefault();
+
+    const sc = $('.views');
+    MARQ.vy = 0;
+    if (sc) {
+      const r = sc.getBoundingClientRect();
+      const edge = 48;
+      if (e.clientY < r.top + edge) MARQ.vy = -Math.ceil(((r.top + edge - e.clientY) / edge) * 22);
+      else if (e.clientY > r.bottom - edge) MARQ.vy = Math.ceil(((e.clientY - (r.bottom - edge)) / edge) * 22);
+    }
+    marqPaint();
+  }
+
+  function marqTick() {
+    if (!MARQ.active) return;
+    const sc = $('.views');
+    if (MARQ.moved && MARQ.vy && sc) {
+      const before = sc.scrollTop;
+      sc.scrollTop = before + MARQ.vy;
+      if (sc.scrollTop !== before) marqPaint();
+    }
+    MARQ.raf = requestAnimationFrame(marqTick);
+  }
+
+  function marqEnd() {
+    if (!MARQ.active) return;
+    const moved = MARQ.moved;
+    const fromCard = MARQ.fromCard;
+    const additive = MARQ.additive;
+    marqStop();
+    if (!moved) {
+      if (!fromCard && !additive && state.photos.selected.size) {
+        state.photos.selected.clear();
+        $$('.photo').forEach((card) => {
+          card.classList.remove('selected');
+          const cb = $('.pick', card);
+          if (cb) cb.checked = false;
+        });
+        updatePhotoSelected();
+        $('#photoSelectAll').checked = false;
+      }
+      return;
+    }
+
+    $$('.photo').forEach((card) => {
+      const it = state.photos.items[Number(card.dataset.index)];
+      if (!it) return;
+      if (card.classList.contains('selected')) state.photos.selected.add(it.path);
+      else state.photos.selected.delete(it.path);
+    });
+    updatePhotoSelected();
+    $('#photoSelectAll').checked =
+      state.photos.items.length > 0 && state.photos.items.every((it) => state.photos.selected.has(it.path));
+    MARQ.suppressUntil = Date.now() + 150;
+  }
+
+  function marqKey(e) {
+    if (e.key !== 'Escape' || !MARQ.active) return;
+    e.stopPropagation();
+    const prev = MARQ.prev;
+    marqStop();
+    state.photos.selected = new Set(prev);
+    renderPhotos();
+  }
+
+  function marqStart(e) {
+    if (e.button !== 0 || !state.photos.items.length) return;
+    if (!$('#view-photos').classList.contains('active')) return;
+    if (e.target.closest('.view-head, .toolbar, .load-more, button, select, a, input, label')) return;
+    if (window.matchMedia && window.matchMedia('(hover: none)').matches) return; // 触屏保持滚动
+
+    const scroller = $('.views');
+    MARQ.active = true;
+    MARQ.moved = false;
+    MARQ.additive = e.shiftKey || e.ctrlKey || e.metaKey;
+    MARQ.x0 = e.clientX;
+    MARQ.y0 = e.clientY;
+    MARQ.lastX = e.clientX;
+    MARQ.lastY = e.clientY;
+    MARQ.scroll0 = scroller ? scroller.scrollTop : 0;
+    MARQ.vy = 0;
+    MARQ.prev = new Set(state.photos.selected);
+    MARQ.base = MARQ.additive ? new Set(state.photos.selected) : new Set();
+    MARQ.fromCard = !!e.target.closest('.photo');
+    document.addEventListener('mousemove', marqMove, true);
+    document.addEventListener('mouseup', marqEnd, true);
+    document.addEventListener('keydown', marqKey, true);
+    MARQ.raf = requestAnimationFrame(marqTick);
+    e.preventDefault();
+  }
+
+  $('.views').addEventListener('mousedown', marqStart);
+  $('#photoGrid').addEventListener('dragstart', (e) => e.preventDefault());
 
   // ---------- 删除照片 ----------
   async function deletePhotos(paths) {

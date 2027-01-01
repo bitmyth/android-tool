@@ -357,6 +357,16 @@ input[type="checkbox"] { accent-color: var(--accent); width: 14px; height: 14px;
   grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
   gap: 8px;
 }
+.photo-grid.dragging { user-select: none; cursor: crosshair; }
+.photo-grid.dragging .photo { cursor: crosshair; }
+.marquee {
+  position: fixed; z-index: 70; display: none;
+  border: 1px dashed rgba(120, 178, 255, 0.95);
+  background: rgba(77, 141, 255, 0.17);
+  border-radius: 4px;
+  box-shadow: 0 0 0 1px rgba(77, 141, 255, 0.25) inset;
+  pointer-events: none;
+}
 .photo {
   position: relative;
   aspect-ratio: 1 / 1;
@@ -366,7 +376,7 @@ input[type="checkbox"] { accent-color: var(--accent); width: 14px; height: 14px;
   border: 1px solid var(--border-soft);
   cursor: zoom-in;
 }
-.photo img { width: 100%; height: 100%; object-fit: cover; display: block; transition: transform 0.35s; }
+.photo img { width: 100%; height: 100%; object-fit: cover; display: block; transition: transform 0.35s; -webkit-user-drag: none; }
 .photo:hover img { transform: scale(1.05); }
 .photo.selected { outline: 2px solid var(--accent); outline-offset: -2px; }
 .photo .pick {
