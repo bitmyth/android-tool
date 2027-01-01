@@ -15,7 +15,8 @@
 | 模块 | 能力 |
 | --- | --- |
 | 概览 | 设备型号、Android 版本、全部系统属性、电池（电量/温度/电压/充电状态）、存储占用、内存、屏幕分辨率与密度、运行时长、CPU 核心；一键截屏抓取手机当前画面 |
-| 短信 | 读取全部短信（收件箱/已发送/全部），按号码与内容搜索，导出 CSV（Excel 可直接打开，带 BOM）或 JSON |
+| 短信 | 读取全部短信（收件箱/已发送/全部），按号码与内容搜索，点击任意一条看详情（provider 全部字段：会话 ID、时间、发送时间、类型、已读、短信中心、卡槽等 + 其他原始列），单条删除（无 root 的机器系统会拒绝 WRITE_SMS 写入，界面会明确提示原因；root 设备自动走 `su` 删除），导出 CSV（Excel 可直接打开，带 BOM）或 JSON |
+| 通话 | 读出全部通话记录（后缀 `call_log/calls` 全量解析），按类型（全部/呼入/呼出/未接）与号码、联系人、归属地搜索，汇总统计（呼入/呼出/未接条数与累计通话时长），点击任意一条看详情（类型、时长、归属地、SIM、运营商账户等字段） |
 | 照片 | 扫描 DCIM、Pictures、Screenshots、Download 下的全部图片，服务端生成并缓存缩略图，按相册筛选、大图预览（自适应窗口，支持滚轮/双指缩放与拖拽移动）、照片详情（尺寸/文件属性 + 完整 EXIF + GPS 拍摄地点与地图跳转）、鼠标拖拽框选、单张或批量删除、批量拉取到电脑（保持原有目录结构）、选中后页面底部弹出悬浮操作栏（已选 N 张 · 下载到电脑 · 删除 · 取消） |
 | 文件 | 浏览手机存储、面包屑导航、下载（浏览器直下）、上传/拖拽推送、新建目录、删除、批量拉取到电脑 |
 | 应用 | 第三方/系统/全部应用列表、应用详情（版本名/版本号/minSdk/targetSdk/ABI/Split/签名方案/安装来源/UID/安装与更新时间/APK 路径与大小/dataDir/运行状态/权限授予情况）、一键启动或强制停止应用、导出 APK、卸载、安装本地 APK（实时安装日志） |
@@ -98,6 +99,10 @@ go build -o bin/android-tool .
 | GET | `/api/sms/list` | 短信分页 `?box=all\|inbox\|sent&q=&offset=&limit=` |
 | GET | `/api/sms/threads` | 按号码聚合的会话 |
 | GET | `/api/sms/export` | 导出 `?format=csv\|json` |
+| GET | `/api/sms/detail` | 短信详情 `?id=`（字段已按中文名整理，另附未收录的原始列） |
+| POST | `/api/sms/delete` | 删除短信 `{ids[]}` → `{removed[],failed[]}`，删除后回查确认，无写入权限时返回原因 |
+| GET | `/api/calls/list` | 通话记录 `?filter=all\|incoming\|outgoing\|missed&q=&offset=&limit=&refresh=1`（含汇总统计） |
+| GET | `/api/calls/detail` | 通话详情 `?id=` |
 | GET | `/api/media/photos` | 照片列表 `?bucket=&offset=&limit=&refresh=1` |
 | GET | `/api/media/thumb` | 缩略图 `?path=&w=&v=`（服务端缓存） |
 | GET | `/api/media/raw` | 原图 `?path=&download=1` |

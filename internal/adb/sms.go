@@ -235,3 +235,71 @@ func csvField(s string) string {
 
 // ErrNoSMSProvider 表示设备上没有可读的短信数据库。
 var ErrNoSMSProvider = errors.New("短信数据库不可访问")
+
+// MessageDetail 读取单条短信的全部字段（含 provider 里的每一项列）。
+func (a *ADB) MessageDetail(ctx context.Context, id int64) (map[string]string, error) {
+	out, err := a.Shell(ctx, fmt.Sprintf(`content query --uri content://sms/%d`, id))
+	rows := ParseContentRows(out)
+	if len(rows) == 0 {
+		if err != nil {
+			return nil, err
+		}
+		return nil, fmt.Errorf("短信 %d 不存在（可能已被删除）", id)
+	}
+	return rows[0], nil
+}
+
+// DeleteResult 是批量删除短信的结果。
+type DeleteResult struct {
+	Removed []int64          `json:"removed"`
+	Failed  map[int64]string `json:"failed"`
+}
+
+// 短信写入需要 WRITE_SMS（签名级权限），普通 shell 删不掉，只有 root 才行。
+const errSMSNoPermission = "系统不允许 adb 删除短信（WRITE_SMS 是系统级权限，需要 root 或在手机上手动删除）"
+
+// DeleteMessages 逐条删除短信，并在删除后回查确认，避免"命令成功但没删掉"的假象。
+// 无 root 时先走 shell，再尝试 su；两者都删不掉就明确报告原因。
+func (a *ADB) DeleteMessages(ctx context.Context, ids []int64) DeleteResult {
+	res := DeleteResult{Removed: []int64{}, Failed: map[int64]string{}}
+	rootTried := false
+	hasRoot := false
+
+	gone := func(id int64) bool {
+		out, _ := a.Shell(ctx, fmt.Sprintf("content query --uri content://sms/%d", id))
+		return !strings.Contains(out, "Row:")
+	}
+
+	for _, id := range ids {
+		if id <= 0 {
+			continue
+		}
+		// 先确认这条还在，避免"命令成功但本来就不存在"被当成删除成功
+		if gone(id) {
+			res.Failed[id] = "记录不存在或已被删除"
+			continue
+		}
+		if _, err := a.Shell(ctx, fmt.Sprintf("content delete --uri content://sms/%d", id)); err != nil && !gone(id) {
+			// 命令报错且记录还在，后面再试 root
+		}
+		if gone(id) {
+			res.Removed = append(res.Removed, id)
+			continue
+		}
+		// shell 删不掉，尝试 root
+		if !rootTried {
+			rootTried = true
+			if out, err := a.Shell(ctx, "su -c id"); err == nil && strings.Contains(out, "uid=0") {
+				hasRoot = true
+			}
+		}
+		if hasRoot {
+			if _, err := a.Shell(ctx, fmt.Sprintf("su -c 'content delete --uri content://sms/%d'", id)); err == nil && gone(id) {
+				res.Removed = append(res.Removed, id)
+				continue
+			}
+		}
+		res.Failed[id] = errSMSNoPermission
+	}
+	return res
+}

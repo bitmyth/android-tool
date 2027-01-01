@@ -339,6 +339,26 @@ input[type="checkbox"] { accent-color: var(--accent); width: 14px; height: 14px;
   background: linear-gradient(145deg, #24344a, #1a2735);
   color: #8fb4e8;
 }
+.sms-item { cursor: pointer; }
+.sms-main { min-width: 0; }
+.sms-del { margin-left: 6px; opacity: 0; transition: opacity 0.15s; }
+.sms-item:hover .sms-del { opacity: 1; }
+.sms-detail-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.sms-detail-body {
+  margin: 10px 0 4px;
+  padding: 12px 14px;
+  border-radius: 10px;
+  border: 1px solid var(--border-soft);
+  background: #0b1118;
+  color: #dbe6f3;
+  font-size: 13.5px;
+  line-height: 1.7;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.call-table .call-row { cursor: pointer; }
+.call-num { font-size: 13px; }
+.call-sub { margin-top: 3px; font-size: 11.5px; color: #8ea3ba; word-break: break-all; }
 .sms-head { display: flex; align-items: center; gap: 8px; margin-bottom: 4px; }
 .sms-addr { font-weight: 600; font-size: 13.5px; }
 .sms-time { color: var(--muted); font-size: 11.5px; margin-left: auto; }

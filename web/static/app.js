@@ -155,6 +155,7 @@
     dataDir: '',
     loaded: {},
     sms: { box: 'all', q: '', offset: 0, total: 0, items: [] },
+    calls: { filter: 'all', q: '', offset: 0, total: 0, filtered: 0, items: [], stats: null },
     photos: { bucket: '', offset: 0, total: 0, allTotal: 0, items: [], selected: new Set(), retry: 0, force: false, info: new Map() },
     files: { path: '/sdcard', entries: [], selected: new Set() },
     apps: { filter: 'third', q: '' },
@@ -254,6 +255,7 @@
   const loaders = {
     overview: loadOverview,
     sms: loadSms,
+    calls: loadCalls,
     photos: loadPhotos,
     files: loadFiles,
     apps: loadApps,
@@ -441,13 +443,14 @@
         const tag = m.type === 1 ? `<span class="tag in">接收</span>` : m.type === 2 ? `<span class="tag out">发送</span>` : `<span class="tag">${esc(m.typeText)}</span>`;
         const unread = !m.read && m.type === 1 ? '<span class="tag unread">未读</span>' : '';
         return `
-        <div class="sms-item">
+        <div class="sms-item" data-id="${m.id}" title="点击查看短信详情">
           <div class="sms-avatar">${esc(head(m.address))}</div>
-          <div>
+          <div class="sms-main">
             <div class="sms-head">
               <span class="sms-addr">${esc(m.address)}</span>
               ${tag}${unread}
               <span class="sms-time">${fmtTime(m.date, true)}</span>
+              <button class="btn sm danger sms-del" data-del="${m.id}">删除</button>
             </div>
             <div class="sms-body">${esc(m.body)}</div>
           </div>
@@ -455,6 +458,152 @@
       })
       .join('');
     $('#smsMore').hidden = state.sms.items.length >= state.sms.total;
+  }
+
+  // 短信详情弹窗（字段来自 provider 全部列）
+  async function showSmsDetail(id) {
+    if (!state.current) return toast('请先连接设备', 'err');
+    Modal.openInfo('短信详情', '<p class="empty">读取短信详情…</p>');
+    Modal.addButton('关闭', 'ghost', Modal.hide);
+    let d;
+    try {
+      d = await api('/api/sms/detail?id=' + id);
+    } catch (err) {
+      $('#modalResult').innerHTML = `<p class="empty">读取失败：${esc(err.message)}</p>`;
+      return;
+    }
+    const m = d.message || {};
+    const tag = m.type === 1 ? '<span class="tag in">接收</span>' : m.type === 2 ? '<span class="tag out">发送</span>' : `<span class="tag">${esc(m.typeText || '')}</span>`;
+    const unread = m.read ? '' : '<span class="tag unread">未读</span>';
+    const rows = (d.fields || []).filter((f) => f.key !== 'body');
+    const extra = d.extra || [];
+    const secHtml = (title, list) =>
+      list.length
+        ? `<div class="info-sec"><h4>${esc(title)}</h4>${list
+            .map((f) => `<div class="info-row"><div class="info-k">${esc(f.label)}</div><div class="info-v">${esc(f.value)}</div></div>`)
+            .join('')}</div>`
+        : '';
+    $('#modalResult').innerHTML = `
+      <div class="sms-detail-head">
+        <span class="sms-addr mono">${esc(m.address || '未知号码')}</span>
+        ${tag}${unread}
+        <span class="sms-time">${fmtTime(m.date, true)}</span>
+      </div>
+      <div class="sms-detail-body">${esc(m.body || '(无内容)')}</div>
+      ${secHtml('短信字段', rows)}
+      ${secHtml('其他字段', extra)}`;
+    Modal.addButton('删除这条短信', 'danger', () => deleteSms([id], { fromModal: true }));
+  }
+
+  // 删除短信（单条或批量）
+  async function deleteSms(ids, opts = {}) {
+    if (!ids.length) return;
+    const tip = ids.length === 1 ? '确认删除这条短信？删除后无法恢复。' : `确认删除选中的 ${ids.length} 条短信？删除后无法恢复。`;
+    if (!confirm(tip)) return;
+    try {
+      const res = await postJSON('/api/sms/delete', { ids });
+      const ok = (res.removed || []).length;
+      const bad = res.failed || [];
+      if (ok) toast(`已删除 ${ok} 条短信`, 'ok');
+      if (bad.length) toast(`有 ${bad.length} 条删除失败：${bad[0].error}`, 'err');
+      if (!ok && !bad.length) toast('没有删除任何短信', 'err');
+      if (opts.fromModal && ok) Modal.hide();
+      state.sms.items = state.sms.items.filter((m) => !(res.removed || []).includes(m.id));
+      if (ok) loadSms(true);
+    } catch (err) {
+      toast('删除失败：' + err.message, 'err');
+    }
+  }
+
+  // ---------- 通话记录 ----------
+  function fmtDuration(sec) {
+    const n = Number(sec) || 0;
+    if (n <= 0) return '未接通';
+    if (n < 60) return n + ' 秒';
+    const m = Math.floor(n / 60);
+    const s = n % 60;
+    if (m < 60) return s ? `${m} 分 ${s} 秒` : `${m} 分`;
+    return `${Math.floor(m / 60)} 小时 ${m % 60} 分`;
+  }
+
+  async function loadCalls(reset = true) {
+    if (!state.current) {
+      $('#callBody').innerHTML = '<tr><td colspan="4" class="empty">请先连接设备</td></tr>';
+      return;
+    }
+    if (reset) {
+      state.calls.offset = 0;
+      state.calls.items = [];
+      $('#callBody').innerHTML = '<tr><td colspan="4" class="empty">读取通话记录中…（通话记录较多时需要几秒）</td></tr>';
+    }
+    const { filter, q, offset } = state.calls;
+    const params = new URLSearchParams({ filter, q, offset: String(offset), limit: '100' });
+    try {
+      const data = await api('/api/calls/list?' + params);
+      state.calls.total = data.total;
+      state.calls.filtered = data.filtered;
+      state.calls.stats = data.stats || null;
+      state.calls.items = reset ? data.items : state.calls.items.concat(data.items);
+      state.calls.offset = state.calls.items.length;
+      const st = data.stats || {};
+      $('#callSummary').textContent =
+        `共 ${data.total} 条 · 呼入 ${st.incoming || 0} · 呼出 ${st.outgoing || 0} · 未接 ${st.missed || 0} · 累计通话 ${st.talkText || '0 秒'}` +
+        (data.filtered !== data.total ? ` · 当前匹配 ${data.filtered} 条` : '');
+      renderCalls();
+    } catch (e) {
+      $('#callBody').innerHTML = `<tr><td colspan="4" class="empty">读取失败：${esc(e.message)}</td></tr>`;
+    }
+  }
+
+  function renderCalls() {
+    const items = state.calls.items;
+    if (!items.length) {
+      $('#callBody').innerHTML = `<tr><td colspan="4" class="empty">${state.calls.q || state.calls.filter !== 'all' ? '没有匹配的通话记录' : '这台设备上没有读到通话记录（部分系统需要通话记录权限）'}</td></tr>`;
+      $('#callMore').hidden = true;
+      return;
+    }
+    $('#callBody').innerHTML = items
+      .map((c) => {
+        const cls = c.type === 1 ? 'in' : c.type === 2 ? 'out' : '';
+        const missed = c.missedCount > 1 ? `<span class="tag">×${c.missedCount}</span>` : '';
+        const sub = [c.name, c.location, c.sim].filter(Boolean).map(esc).join(' · ');
+        return `
+        <tr class="call-row" data-call="${c.id}" title="点击查看通话详情">
+          <td>
+            <div class="call-num mono">${esc(c.number)}</div>
+            ${sub ? `<div class="call-sub">${sub}</div>` : ''}
+          </td>
+          <td><span class="tag ${cls}">${esc(c.typeText)}</span>${missed}</td>
+          <td class="muted">${fmtDuration(c.duration)}</td>
+          <td class="muted">${fmtTime(c.date, true)}</td>
+        </tr>`;
+      })
+      .join('');
+    $('#callMore').hidden = state.calls.items.length >= state.calls.filtered;
+  }
+
+  async function showCallDetail(id) {
+    if (!state.current) return toast('请先连接设备', 'err');
+    Modal.openInfo('通话详情', '<p class="empty">读取通话记录…</p>');
+    Modal.addButton('关闭', 'ghost', Modal.hide);
+    let d;
+    try {
+      d = await api('/api/calls/detail?id=' + id);
+    } catch (err) {
+      $('#modalResult').innerHTML = `<p class="empty">读取失败：${esc(err.message)}</p>`;
+      return;
+    }
+    const num = (d.fields || []).find((f) => f.key === 'number');
+    const secHtml = (title, list) =>
+      list.length
+        ? `<div class="info-sec"><h4>${esc(title)}</h4>${list
+            .map((f) => `<div class="info-row"><div class="info-k">${esc(f.label)}</div><div class="info-v">${esc(f.value)}</div></div>`)
+            .join('')}</div>`
+        : '';
+    $('#modalResult').innerHTML = `
+      <div class="sms-detail-head"><span class="sms-addr mono">${esc(num ? num.value : '')}</span></div>
+      ${secHtml('通话字段', d.fields || [])}
+      ${secHtml('其他字段', d.extra || [])}`;
   }
 
   // ---------- 照片 ----------
@@ -1689,6 +1838,30 @@
   $('#smsSearch').addEventListener('input', debounce((e) => { state.sms.q = e.target.value.trim(); loadSms(true); }));
   $('#btnSmsReload').onclick = () => loadSms(true);
   $('#btnSmsMore').onclick = () => loadSms(false);
+  $('#smsList').addEventListener('click', (e) => {
+    const del = e.target.closest('[data-del]');
+    if (del) {
+      e.stopPropagation();
+      return deleteSms([Number(del.dataset.del)]);
+    }
+    const item = e.target.closest('.sms-item');
+    if (item) showSmsDetail(Number(item.dataset.id));
+  });
+
+  $('#callFilter').addEventListener('click', (e) => {
+    const b = e.target.closest('.seg');
+    if (!b) return;
+    $$('#callFilter .seg').forEach((s) => s.classList.toggle('active', s === b));
+    state.calls.filter = b.dataset.filter;
+    loadCalls(true);
+  });
+  $('#callSearch').addEventListener('input', debounce((e) => { state.calls.q = e.target.value.trim(); loadCalls(true); }));
+  $('#btnCallsReload').onclick = () => loadCalls(true);
+  $('#btnCallMore').onclick = () => loadCalls(false);
+  $('#callBody').addEventListener('click', (e) => {
+    const row = e.target.closest('[data-call]');
+    if (row) showCallDetail(Number(row.dataset.call));
+  });
 
   $('#photoBucket').onchange = (e) => {
     state.photos.bucket = e.target.value;

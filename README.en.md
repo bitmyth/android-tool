@@ -98,6 +98,10 @@ On the phone: Settings → Developer options → enable **USB debugging**, then 
 | GET | `/api/sms/list` | paginated messages `?box=all\|inbox\|sent&q=&offset=&limit=` |
 | GET | `/api/sms/threads` | conversations grouped by phone number |
 | GET | `/api/sms/export` | export `?format=csv\|json` |
+| GET | `/api/sms/detail` | message details `?id=` (labelled fields plus any extra raw columns) |
+| POST | `/api/sms/delete` | delete messages `{ids[]}` → `{removed[],failed[]}`, verified by re-query; returns the reason when the device refuses |
+| GET | `/api/calls/list` | call log `?filter=all\|incoming\|outgoing\|missed&q=&offset=&limit=&refresh=1` (with summary stats) |
+| GET | `/api/calls/detail` | call details `?id=` |
 | GET | `/api/media/photos` | photo list `?bucket=&offset=&limit=&refresh=1` |
 | GET | `/api/media/thumb` | thumbnail `?path=&w=&v=` (cached server-side) |
 | GET | `/api/media/raw` | original file `?path=&download=1` |

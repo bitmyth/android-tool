@@ -40,10 +40,12 @@ type Server struct {
 	// replaySem 保证同一时刻只有一路脚本在重放
 	replaySem chan struct{}
 
-	mu       sync.Mutex
-	smsBox   string
-	smsCache []adb.Message
-	smsAt    time.Time
+	mu         sync.Mutex
+	smsBox     string
+	smsCache   []adb.Message
+	smsAt      time.Time
+	callsCache []adb.Call
+	callsAt    time.Time
 
 	mux *http.ServeMux
 }
@@ -109,6 +111,11 @@ func (s *Server) routes() {
 	m.HandleFunc("GET /api/sms/list", s.handleSMSList)
 	m.HandleFunc("GET /api/sms/threads", s.handleSMSThreads)
 	m.HandleFunc("GET /api/sms/export", s.handleSMSExport)
+	m.HandleFunc("GET /api/sms/detail", s.handleSMSDetail)
+	m.HandleFunc("POST /api/sms/delete", s.handleSMSDelete)
+
+	m.HandleFunc("GET /api/calls/list", s.handleCalls)
+	m.HandleFunc("GET /api/calls/detail", s.handleCallDetail)
 
 	m.HandleFunc("GET /api/media/photos", s.handlePhotos)
 	m.HandleFunc("GET /api/media/thumb", s.handleThumb)
