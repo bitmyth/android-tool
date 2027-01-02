@@ -168,7 +168,7 @@
     sms: { box: 'all', q: '', offset: 0, total: 0, items: [] },
     calls: { filter: 'all', q: '', offset: 0, total: 0, filtered: 0, items: [], stats: null },
     photos: { bucket: '', offset: 0, total: 0, allTotal: 0, items: [], selected: new Set(), retry: 0, force: false, loading: false, info: new Map() },
-    videos: { bucket: '', offset: 0, total: 0, allTotal: 0, items: [], buckets: [], retry: 0, force: false, loading: false, bytes: 0, durationSum: 0, playIndex: -1 },
+    videos: { bucket: '', offset: 0, total: 0, allTotal: 0, items: [], buckets: [], retry: 0, force: false, loading: false, bytes: 0, durationSum: 0, playIndex: -1, selected: new Set() },
     files: { path: '/sdcard', entries: [], selected: new Set() },
     apps: { filter: 'third', q: '' },
     logs: {
@@ -764,7 +764,13 @@
     // 有选中就弹出底部操作栏（框选、勾选、全选都走这里）
     $('#photoSelCount').textContent = `已选 ${n} 张`;
     $('#photoSelBar').classList.toggle('hidden', n === 0);
-    document.body.classList.toggle('has-selbar', n > 0);
+    syncSelBar();
+  }
+
+  // 底部操作栏会顶起 toast 和"加载更多"，两个页面共用同一个 body 标记
+  function syncSelBar() {
+    const on = state.photos.selected.size > 0 || state.videos.selected.size > 0;
+    document.body.classList.toggle('has-selbar', on);
   }
 
   // 清空当前选择，并把卡片上的勾一并撤掉
@@ -816,12 +822,42 @@
     updatePhotoSelected();
   });
 
-  // ---------- 鼠标框选 ----------
+  // ---------- 鼠标框选（照片页和视频页共用一套） ----------
+  // surface 描述"当前页面的网格、卡片类名和选中集合"，框选逻辑只认 surface
+  function surfaceOf(view) {
+    if (view === 'videos') return { name: 'videos', grid: $('#videoGrid'), card: '.video-card' };
+    return { name: 'photos', grid: $('#photoGrid'), card: '.photo' };
+  }
+  function activeSurface() {
+    return surfaceOf($('#view-videos').classList.contains('active') ? 'videos' : 'photos');
+  }
+  function surfaceItems(sf) {
+    return sf.name === 'videos' ? state.videos.items : state.photos.items;
+  }
+  function surfaceSet(sf) {
+    return sf.name === 'videos' ? state.videos.selected : state.photos.selected;
+  }
+  function surfaceCards(sf) {
+    return Array.from(sf.grid.querySelectorAll(sf.card));
+  }
+  function surfaceUpdate(sf) {
+    if (sf.name === 'videos') updateVideoSelected();
+    else updatePhotoSelected();
+  }
+  function surfaceRender(sf) {
+    if (sf.name === 'videos') renderVideos();
+    else renderPhotos();
+  }
+  function surfaceSelectAll(sf, on) {
+    const cb = sf.name === 'videos' ? $('#videoSelectAll') : $('#photoSelectAll');
+    if (cb) cb.checked = on;
+  }
+
   const MARQ = {
     active: false, moved: false, additive: false,
     x0: 0, y0: 0, lastX: 0, lastY: 0,
     scroll0: 0, vy: 0, raf: 0, suppressUntil: 0, el: null,
-    base: new Set(), prev: new Set(), fromCard: false,
+    base: new Set(), prev: new Set(), fromCard: false, surf: null,
   };
 
   function marqOverlay() {
@@ -856,13 +892,16 @@
     el.style.width = `${Math.max(0, rect.right - rect.left)}px`;
     el.style.height = `${Math.max(0, rect.bottom - rect.top)}px`;
 
-    $$('.photo').forEach((card) => {
+    const sf = MARQ.surf;
+    if (!sf) return;
+    const items = surfaceItems(sf);
+    surfaceCards(sf).forEach((card) => {
       const r = card.getBoundingClientRect();
       const hit = r.right >= rect.left && r.left <= rect.right && r.bottom >= rect.top && r.top <= rect.bottom;
-      const it = state.photos.items[Number(card.dataset.index)];
+      const it = items[Number(card.dataset.index)];
       const on = hit || !!(it && MARQ.base.has(it.path));
       card.classList.toggle('selected', on);
-      const cb = $('.pick', card);
+      const cb = card.querySelector('.pick');
       if (cb) cb.checked = on;
     });
   }
@@ -876,7 +915,7 @@
     MARQ.vy = 0;
     MARQ.active = false;
     MARQ.moved = false;
-    $('#photoGrid').classList.remove('dragging');
+    if (MARQ.surf) MARQ.surf.grid.classList.remove('dragging');
     if (MARQ.el) MARQ.el.style.display = 'none';
   }
 
@@ -886,10 +925,10 @@
     MARQ.lastY = e.clientY;
     if (!MARQ.moved && Math.hypot(e.clientX - MARQ.x0, e.clientY - MARQ.y0) > 4) {
       MARQ.moved = true;
-      $('#photoGrid').classList.add('dragging');
-      if (!MARQ.additive && state.photos.selected.size) {
-        state.photos.selected.clear();
-        updatePhotoSelected();
+      if (MARQ.surf) MARQ.surf.grid.classList.add('dragging');
+      if (!MARQ.additive && MARQ.surf && surfaceSet(MARQ.surf).size) {
+        surfaceSet(MARQ.surf).clear();
+        surfaceUpdate(MARQ.surf);
       }
       marqPaint();
     }
@@ -923,30 +962,34 @@
     const moved = MARQ.moved;
     const fromCard = MARQ.fromCard;
     const additive = MARQ.additive;
+    const sf = MARQ.surf;
     marqStop();
+    if (!sf) return;
+
     if (!moved) {
-      if (!fromCard && !additive && state.photos.selected.size) {
-        state.photos.selected.clear();
-        $$('.photo').forEach((card) => {
+      // 空白处单击：清掉当前页面的选择
+      if (!fromCard && !additive && surfaceSet(sf).size) {
+        surfaceSet(sf).clear();
+        surfaceCards(sf).forEach((card) => {
           card.classList.remove('selected');
-          const cb = $('.pick', card);
+          const cb = card.querySelector('.pick');
           if (cb) cb.checked = false;
         });
-        updatePhotoSelected();
-        $('#photoSelectAll').checked = false;
+        surfaceUpdate(sf);
+        surfaceSelectAll(sf, false);
       }
       return;
     }
 
-    $$('.photo').forEach((card) => {
-      const it = state.photos.items[Number(card.dataset.index)];
+    surfaceCards(sf).forEach((card) => {
+      const it = surfaceItems(sf)[Number(card.dataset.index)];
       if (!it) return;
-      if (card.classList.contains('selected')) state.photos.selected.add(it.path);
-      else state.photos.selected.delete(it.path);
+      if (card.classList.contains('selected')) surfaceSet(sf).add(it.path);
+      else surfaceSet(sf).delete(it.path);
     });
-    updatePhotoSelected();
-    $('#photoSelectAll').checked =
-      state.photos.items.length > 0 && state.photos.items.every((it) => state.photos.selected.has(it.path));
+    surfaceUpdate(sf);
+    const items = surfaceItems(sf);
+    surfaceSelectAll(sf, items.length > 0 && items.every((it) => surfaceSet(sf).has(it.path)));
     MARQ.suppressUntil = Date.now() + 150;
   }
 
@@ -954,18 +997,26 @@
     if (e.key !== 'Escape' || !MARQ.active) return;
     e.stopPropagation();
     const prev = MARQ.prev;
+    const sf = MARQ.surf;
     marqStop();
-    state.photos.selected = new Set(prev);
-    renderPhotos();
+    if (!sf) return;
+    const restored = new Set(prev);
+    if (sf.name === 'videos') state.videos.selected = restored;
+    else state.photos.selected = restored;
+    surfaceRender(sf);
   }
 
   function marqStart(e) {
-    if (e.button !== 0 || !state.photos.items.length) return;
-    if (!$('#view-photos').classList.contains('active')) return;
+    if (e.button !== 0) return;
+    const sf = activeSurface();
+    if (!surfaceItems(sf).length) return;
+    if (!sf.grid) return;
+    if ($('#view-photos').classList.contains('active') === false && $('#view-videos').classList.contains('active') === false) return;
     if (e.target.closest('.view-head, .toolbar, .load-more, button, select, a, input, label')) return;
     if (window.matchMedia && window.matchMedia('(hover: none)').matches) return; // 触屏保持滚动
 
     const scroller = $('.views');
+    MARQ.surf = sf;
     MARQ.active = true;
     MARQ.moved = false;
     MARQ.additive = e.shiftKey || e.ctrlKey || e.metaKey;
@@ -975,9 +1026,9 @@
     MARQ.lastY = e.clientY;
     MARQ.scroll0 = scroller ? scroller.scrollTop : 0;
     MARQ.vy = 0;
-    MARQ.prev = new Set(state.photos.selected);
-    MARQ.base = MARQ.additive ? new Set(state.photos.selected) : new Set();
-    MARQ.fromCard = !!e.target.closest('.photo');
+    MARQ.prev = new Set(surfaceSet(sf));
+    MARQ.base = MARQ.additive ? new Set(surfaceSet(sf)) : new Set();
+    MARQ.fromCard = !!e.target.closest(sf.card);
     document.addEventListener('mousemove', marqMove, true);
     document.addEventListener('mouseup', marqEnd, true);
     document.addEventListener('keydown', marqKey, true);
@@ -987,6 +1038,7 @@
 
   $('.views').addEventListener('mousedown', marqStart);
   $('#photoGrid').addEventListener('dragstart', (e) => e.preventDefault());
+  $('#videoGrid').addEventListener('dragstart', (e) => e.preventDefault());
 
   // ---------- 删除照片 ----------
   async function deletePhotos(paths) {
@@ -1544,11 +1596,12 @@
   function videoCard(it, i) {
     const res = it.width && it.height ? ` · ${it.width}×${it.height}` : '';
     return `
-        <div class="video-card" data-index="${i}" title="${esc(it.path)}">
+        <div class="video-card${state.videos.selected.has(it.path) ? ' selected' : ''}" data-index="${i}" title="${esc(it.path)}">
           <div class="vc-thumb loading">
             <img class="vc-cover" src="${videoCoverUrl(it, 480)}" alt="" loading="lazy" decoding="async" />
             <span class="vc-play"></span>
             <em class="vc-dur">${fmtClock(it.duration)}</em>
+            <input type="checkbox" class="pick" ${state.videos.selected.has(it.path) ? 'checked' : ''} />
           </div>
           <div class="vc-body">
             <b class="vc-name">${esc(it.name)}</b>
@@ -1566,6 +1619,7 @@
     }
     $('#videoGrid').innerHTML = items.map((it, i) => videoCard(it, i)).join('');
     setVideoMore();
+    updateVideoSelected();
   }
 
   function appendVideos(from) {
@@ -1577,6 +1631,45 @@
       'beforeend',
       state.videos.items.slice(from).map((it, k) => videoCard(it, from + k)).join('')
     );
+    updateVideoSelected();
+  }
+
+  function updateVideoSelected() {
+    const n = state.videos.selected.size;
+    $('#videoSelected').textContent = n ? `已选择 ${n} 个` : '未选择（默认拉取全部）';
+    $('#btnVideoPull').textContent = n ? `拉取 ${n} 个到电脑` : '拉取到电脑';
+    $('#videoSelCount').textContent = `已选 ${n} 个`;
+    $('#videoSelBar').classList.toggle('hidden', n === 0);
+    syncSelBar();
+  }
+
+  function videoCards() {
+    return Array.from($('#videoGrid').querySelectorAll('.video-card'));
+  }
+
+  function selectVideo(idx, on) {
+    const it = state.videos.items[idx];
+    if (!it) return;
+    if (on) state.videos.selected.add(it.path);
+    else state.videos.selected.delete(it.path);
+    const card = videoCards()[idx];
+    if (card) {
+      card.classList.toggle('selected', on);
+      const cb = card.querySelector('.pick');
+      if (cb) cb.checked = on;
+    }
+    updateVideoSelected();
+  }
+
+  function clearVideoSelection() {
+    state.videos.selected.clear();
+    videoCards().forEach((card) => {
+      card.classList.remove('selected');
+      const cb = card.querySelector('.pick');
+      if (cb) cb.checked = false;
+    });
+    $('#videoSelectAll').checked = false;
+    updateVideoSelected();
   }
 
   // 打开播放器：直接从手机流式播放，不等整个文件拉下来
@@ -2243,7 +2336,8 @@
   $('.views').addEventListener('scroll', () => { photoAutoFill(); videoAutoFill(); }, { passive: true });
 
   $('#btnVideoMore').onclick = () => loadVideos(false);
-  $('#btnVideoPull').onclick = () => pullVideos([]);
+  // 有选中就拉选中的，没有就拉全部（和照片页一致）
+  $('#btnVideoPull').onclick = () => pullVideos(Array.from(state.videos.selected));
   $('#btnVideoRescan').onclick = () => {
     state.videos.force = true;
     state.videos.retry = 0;
@@ -2253,6 +2347,75 @@
     state.videos.bucket = e.target.value;
     loadVideos(true);
   };
+
+  // ---------- 删除视频 ----------
+  async function deleteVideos(paths) {
+    if (!paths.length) return toast('请先选择要删除的视频', 'err');
+    try {
+      const res = await postJSON('/api/media/video/delete', { paths });
+      const removed = res.removed || [];
+      const failed = res.failed || [];
+      if (removed.length) applyVideoDeleted(removed);
+      if (failed.length) {
+        toast(`已删除 ${removed.length} 个，${failed.length} 个失败：${failed[0].error}`, 'err');
+      } else if (removed.length) {
+        toast(`已从手机删除 ${removed.length} 个视频`, 'ok');
+      }
+      return res;
+    } catch (e) {
+      toast('删除失败：' + e.message, 'err');
+    }
+  }
+
+  // 本地同步删掉的条目，别为了一个删除动作重新扫一遍媒体库
+  function applyVideoDeleted(paths) {
+    const gone = new Set(paths);
+    const bucketHits = new Map();
+    let bytes = 0;
+    let dur = 0;
+    state.videos.items.forEach((it) => {
+      if (!gone.has(it.path)) return;
+      bucketHits.set(it.bucket, (bucketHits.get(it.bucket) || 0) + 1);
+      bytes += it.size || 0;
+      dur += it.duration || 0;
+    });
+    paths.forEach((p) => state.videos.selected.delete(p));
+    state.videos.items = state.videos.items.filter((it) => !gone.has(it.path));
+    const n = paths.length;
+    state.videos.total = Math.max(0, state.videos.total - n);
+    state.videos.allTotal = Math.max(0, state.videos.allTotal - n);
+    state.videos.bytes = Math.max(0, state.videos.bytes - bytes);
+    state.videos.durationSum = Math.max(0, state.videos.durationSum - dur);
+    state.videos.offset = state.videos.items.length;
+    state.videos.buckets = (state.videos.buckets || []).map((b) => {
+      const hit = bucketHits.get(b.name) || 0;
+      return hit ? { ...b, count: Math.max(0, b.count - hit) } : b;
+    });
+    renderVideoBucket();
+    const filter = state.videos.bucket ? ` · 当前筛选 ${state.videos.total} 个` : '';
+    $('#videoSummary').textContent =
+      `共 ${state.videos.allTotal} 个视频 · 合计 ${fmtBytes(state.videos.bytes)} · 总时长 ${fmtClock(state.videos.durationSum)}${filter}`;
+    $('#videoSelectAll').checked = false;
+    if (state.videos.playIndex >= 0) closeVideo(); // 索引会整体前移，正在播的先关掉
+    renderVideos();
+    videoAutoFill();
+  }
+
+  function deleteSelectedVideos() {
+    if (!state.current) return toast('请先连接设备', 'err');
+    const paths = Array.from(state.videos.selected);
+    if (!paths.length) return toast('请先勾选要删除的视频', 'err');
+    if (!confirm(`确认从手机删除选中的 ${paths.length} 个视频？\n删除后不可恢复。`)) return;
+    deleteVideos(paths);
+  }
+
+  $('#btnVideoDelete').onclick = deleteSelectedVideos;
+  $('#btnVidSelDelete').onclick = deleteSelectedVideos;
+  $('#btnVidSelDownload').onclick = () => {
+    if (!state.videos.selected.size) return toast('请先选择视频', 'err');
+    pullVideos(Array.from(state.videos.selected));
+  };
+  $('#btnVidSelCancel').onclick = clearVideoSelection;
   // 封面加载完成淡入；失败则保留渐变底 + 播放按钮，不留破图
   $('#videoGrid').addEventListener(
     'load',
@@ -2280,8 +2443,30 @@
   );
 
   $('#videoGrid').addEventListener('click', (e) => {
+    if (Date.now() < MARQ.suppressUntil) return;
     const card = e.target.closest('.video-card');
-    if (card) openVideo(Number(card.dataset.index));
+    if (!card) return;
+    const idx = Number(card.dataset.index);
+    if (e.target.classList.contains('pick')) {
+      selectVideo(idx, e.target.checked);
+      e.stopPropagation();
+      return;
+    }
+    openVideo(idx);
+  });
+
+  $('#videoSelectAll').addEventListener('change', (e) => {
+    state.videos.items.forEach((it, i) => {
+      if (e.target.checked) state.videos.selected.add(it.path);
+      else state.videos.selected.delete(it.path);
+      const card = videoCards()[i];
+      if (card) {
+        card.classList.toggle('selected', e.target.checked);
+        const cb = card.querySelector('.pick');
+        if (cb) cb.checked = e.target.checked;
+      }
+    });
+    updateVideoSelected();
   });
 
   // 播放器：拉取中/出错都要有反馈

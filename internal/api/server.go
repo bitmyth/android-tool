@@ -133,6 +133,7 @@ func (s *Server) routes() {
 	m.HandleFunc("GET /api/media/video/cover", s.handleVideoCover)
 	m.HandleFunc("GET /api/media/video/stream", s.handleVideoStream)
 	m.HandleFunc("POST /api/media/video/pull", s.handleVideoPull)
+	m.HandleFunc("POST /api/media/video/delete", s.handleVideoDelete)
 
 	m.HandleFunc("GET /api/fs/list", s.handleFSList)
 	m.HandleFunc("GET /api/fs/download", s.handleFSDownload)

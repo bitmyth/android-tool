@@ -38,6 +38,19 @@ func IsVideoPath(p string) bool {
 	return videoExts[strings.ToLower(path.Ext(p))]
 }
 
+// VideoDeletable 判断一个视频文件是否允许在界面上删除：
+// 必须是视频，且不能落在隐藏目录、Android/data、Android/obb 这类应用私有或系统目录。
+func VideoDeletable(p string) bool {
+	p = path.Clean(strings.TrimSpace(p))
+	if !IsVideoPath(p) {
+		return false
+	}
+	if strings.Contains(p, "/Android/data/") || strings.Contains(p, "/Android/obb/") {
+		return false
+	}
+	return !shouldSkip(p)
+}
+
 // VideoBucket 是一个视频分组。
 type VideoBucket struct {
 	Name  string `json:"name"`

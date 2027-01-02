@@ -231,10 +231,25 @@
           </div>
         </div>
 
-        <p class="muted hint-line" id="videoHint">点击卡片在浏览器里直接播放（可以拖进度条，边看边从手机取数据）</p>
+        <div class="toolbar" id="videoToolbar">
+          <label class="checkbox"><input type="checkbox" id="videoSelectAll" /> 全选本页</label>
+          <span class="muted" id="videoSelected">未选择</span>
+          <div class="spacer"></div>
+          <button class="btn danger sm" id="btnVideoDelete">删除所选</button>
+          <span class="muted">点击播放 · 空白处拖拽框选 · Shift 加选</span>
+        </div>
 
         <div class="video-grid" id="videoGrid"><p class="empty">正在读取手机视频…</p></div>
         <div class="load-more" id="videoMore" hidden><button class="btn ghost" id="btnVideoMore">加载更多</button></div>
+
+        <div class="sel-bar hidden" id="videoSelBar">
+          <span class="sel-bar-count" id="videoSelCount">已选 0 个</span>
+          <div class="sel-bar-acts">
+            <button class="btn ghost sm" id="btnVidSelDownload">下载到电脑</button>
+            <button class="btn danger sm" id="btnVidSelDelete">删除</button>
+            <button class="btn ghost sm" id="btnVidSelCancel">取消</button>
+          </div>
+        </div>
       </section>
 
       <!-- 文件 -->
