@@ -1040,23 +1040,70 @@
   $('#photoGrid').addEventListener('dragstart', (e) => e.preventDefault());
   $('#videoGrid').addEventListener('dragstart', (e) => e.preventDefault());
 
+  // ---------- 删除（照片 / 视频共用）：和拉取一样有进度条，中途可停 ----------
+  async function runDelete(url, title, unit, paths, after) {
+    const total = paths.length;
+    Modal.open(title);
+    Modal.log(`准备从手机删除 ${total} ${unit}（不可恢复）`);
+    const ctrl = new AbortController();
+    Modal.setController(ctrl);
+    Modal.addButton('停止', 'ghost', () => Modal.hide());
+
+    const count = (ev) => {
+      const removed = (ev.removed || []).length;
+      const failed = (ev.failed || []).length;
+      Modal.progress(removed + failed, ev.total || total);
+      const parts = [`已删除 ${removed} ${unit}`];
+      if (failed) parts.push(`失败 ${failed} ${unit}`);
+      Modal.result(
+        `<div class="${failed ? '' : 'ok'}">${parts.join('，')}</div>` +
+          (failed ? `<span class="path">${esc(ev.failed[0].path)}：${esc(ev.failed[0].error)}</span>` : '')
+      );
+    };
+
+    try {
+      const res = await streamNDJSON(
+        url + (url.includes('?') ? '&' : '?') + 'stream=1',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ paths }),
+          signal: ctrl.signal,
+        },
+        (ev) => {
+          if (ev.type === 'log') Modal.log(ev.message);
+          else if (ev.type === 'progress') {
+            Modal.progress(ev.done, ev.total);
+            if (ev.message) $('#modalProgressText').textContent += ` · ${ev.message}`;
+          } else if (ev.type === 'done') {
+            count(ev.result);
+            after(ev.result.removed || [], ev.result.failed || []);
+          } else if (ev.type === 'error') {
+            Modal.log('错误：' + ev.message);
+          }
+        },
+        ctrl.signal
+      );
+      return res;
+    } catch (e) {
+      if (e.name !== 'AbortError') {
+        Modal.log('已中断或失败：' + e.message);
+        toast('删除失败：' + e.message, 'err');
+      }
+    }
+  }
+
   // ---------- 删除照片 ----------
   async function deletePhotos(paths) {
     if (!paths.length) return toast('请先选择要删除的照片', 'err');
-    try {
-      const res = await postJSON('/api/media/delete', { paths });
-      const removed = res.removed || [];
-      const failed = res.failed || [];
+    return runDelete('/api/media/delete', paths.length > 1 ? `删除 ${paths.length} 张照片` : '删除照片', '张', paths, (removed, failed) => {
       if (removed.length) applyPhotoDeleted(removed);
       if (failed.length) {
         toast(`已删除 ${removed.length} 张，${failed.length} 张失败：${failed[0].error}`, 'err');
       } else if (removed.length) {
         toast(`已从手机删除 ${removed.length} 张照片`, 'ok');
       }
-      return res;
-    } catch (e) {
-      toast('删除失败：' + e.message, 'err');
-    }
+    });
   }
 
   function applyPhotoDeleted(paths) {
@@ -2351,20 +2398,14 @@
   // ---------- 删除视频 ----------
   async function deleteVideos(paths) {
     if (!paths.length) return toast('请先选择要删除的视频', 'err');
-    try {
-      const res = await postJSON('/api/media/video/delete', { paths });
-      const removed = res.removed || [];
-      const failed = res.failed || [];
+    return runDelete('/api/media/video/delete', paths.length > 1 ? `删除 ${paths.length} 个视频` : '删除视频', '个', paths, (removed, failed) => {
       if (removed.length) applyVideoDeleted(removed);
       if (failed.length) {
         toast(`已删除 ${removed.length} 个，${failed.length} 个失败：${failed[0].error}`, 'err');
       } else if (removed.length) {
         toast(`已从手机删除 ${removed.length} 个视频`, 'ok');
       }
-      return res;
-    } catch (e) {
-      toast('删除失败：' + e.message, 'err');
-    }
+    });
   }
 
   // 本地同步删掉的条目，别为了一个删除动作重新扫一遍媒体库

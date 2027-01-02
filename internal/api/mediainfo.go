@@ -229,20 +229,39 @@ func (s *Server) handleMediaDelete(w http.ResponseWriter, r *http.Request) {
 	failures := make([]failure, 0)
 	seen := map[string]bool{}
 
+	// stream=1 时边删边推 NDJSON 进度，前端就能显示进度条
+	var st *streamer
+	if r.URL.Query().Get("stream") == "1" {
+		st = newStreamer(w)
+		st.log(fmt.Sprintf("开始删除 %d 张照片（不可恢复）", len(req.Paths)))
+	}
+	total := len(req.Paths)
+	n := 0
+
 	for _, raw := range req.Paths {
 		p := strings.TrimSpace(raw)
 		if p == "" || seen[p] {
 			continue
 		}
 		seen[p] = true
+		n++
+
 		// 只允许删除照片索引目录下的图片，避免误删系统文件
 		if !adb.IsPhotoPath(p) {
 			failures = append(failures, failure{Path: p, Error: "不是照片目录下的图片文件，已跳过"})
+			if st != nil {
+				st.log("跳过 " + path.Base(p) + "：不在可删除范围")
+				st.progress(n, total, "")
+			}
 			continue
 		}
 		item, _ := s.media.Item(p)
 		if err := s.adb.Remove(ctx, []string{p}); err != nil {
 			failures = append(failures, failure{Path: p, Error: err.Error()})
+			if st != nil {
+				st.log("失败 " + path.Base(p) + "：" + err.Error())
+				st.progress(n, total, "")
+			}
 			continue
 		}
 		removed = append(removed, p)
@@ -250,15 +269,23 @@ func (s *Server) handleMediaDelete(w http.ResponseWriter, r *http.Request) {
 		if item.Mtime > 0 {
 			s.thumbs.Remove(fmt.Sprintf("%s|%d|320", p, item.Mtime))
 		}
+		if st != nil {
+			st.progress(n, total, path.Base(p))
+		}
 	}
 
 	s.media.Forget(removed)
-	writeJSON(w, map[string]any{
+	res := map[string]any{
 		"ok":      len(removed) > 0,
 		"removed": removed,
 		"failed":  failures,
-		"total":   len(req.Paths),
-	})
+		"total":   total,
+	}
+	if st != nil {
+		st.done(res)
+		return
+	}
+	writeJSON(w, res)
 }
 
 func (s *Server) readHead(ctx context.Context, p string, maxBytes int64) ([]byte, error) {
