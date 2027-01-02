@@ -1258,3 +1258,6 @@ body.has-selbar .load-more { padding-bottom: 78px; }
 .du-name .nm { min-width: 0; flex: 1 1 auto; }
 
 [hidden] { display: none !important; }
+
+.actions-sep { width: 1px; height: 22px; background: var(--border); margin: 0 2px; }
+.rec-screen-hint { margin: 0 0 10px; font-size: 12.5px; }

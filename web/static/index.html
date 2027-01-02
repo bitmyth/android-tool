@@ -396,6 +396,10 @@
             <button class="btn ghost" id="btnCastStop" disabled>停止</button>
             <button class="btn ghost" id="btnCastShot">截图保存</button>
             <button class="btn ghost" id="btnCastFull" title="放大到整个窗口（Esc 退出）">全屏</button>
+            <span class="actions-sep"></span>
+            <button class="btn ghost" id="btnScreenRec" title="用手机的 screenrecord 录制 mp4，最长 180 秒">开始录屏</button>
+            <button class="btn ghost" id="btnScreenRecStop" disabled>停止录屏</button>
+            <a class="btn ghost" id="recScreenDownload" hidden title="下载最近录制的一段 MP4">下载 MP4</a>
           </div>
         </div>
 
@@ -465,15 +469,10 @@
 
         <div class="panel rec-screen-panel">
           <div class="panel-head">
-            <h3>屏幕录制</h3>
+            <h3>最近录像</h3>
             <span class="muted" id="recScreenState">未录制</span>
           </div>
-          <div class="rec-actions">
-            <button class="btn primary sm" id="btnScreenRec">开始录屏</button>
-            <button class="btn ghost sm" id="btnScreenRecStop" disabled>停止并保存</button>
-            <a class="btn ghost sm" id="recScreenDownload" hidden>下载 MP4</a>
-            <span class="muted" id="recScreenHint">用手机的 screenrecord 录制成 mp4，停止后自动拉回电脑（最长 180 秒）</span>
-          </div>
+          <p class="muted rec-screen-hint" id="recScreenHint">「开始录屏」在手机侧用 screenrecord 录 mp4（最长 180 秒），停止后自动拉回电脑，点上方「下载 MP4」保存。</p>
           <div class="rec-files-list" id="recScreenFiles"></div>
         </div>
       </section>

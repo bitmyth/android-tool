@@ -2945,6 +2945,7 @@
         const lim = st.limitSec || r.limit || 180;
         const mmss = (x) => `${Math.floor(x / 60)}:${String(Math.floor(x % 60)).padStart(2, '0')}`;
         $('#recScreenState').innerHTML = `<span class="rec-dot"></span>录制中 ${mmss(sec)} / ${mmss(lim)}`;
+        $('#btnScreenRec').innerHTML = `<span class="rec-dot"></span>录制中 ${mmss(sec)}`;
         $('#btnScreenRec').disabled = true;
         $('#btnScreenRecStop').disabled = false;
       })
@@ -2970,6 +2971,7 @@
   async function startScreenRec() {
     if (!state.current) return toast('请先连接设备', 'err');
     $('#btnScreenRec').disabled = true;
+    $('#btnScreenRec').innerHTML = '<span class="rec-dot"></span>启动中…';
     $('#recScreenState').textContent = '正在启动…';
     try {
       const r = await postJSON('/api/device/screen/record/start', { limit: 180, bitrate: 8000000 });
@@ -2977,7 +2979,9 @@
       state.screenRec.wasRunning = true;
       state.screenRec.limit = r.limitSec || 180;
       state.screenRec.remote = r.remote || '';
-      $('#recScreenHint').textContent = r.woke ? '屏幕原本是熄的，已自动点亮后开始录制' : '录制中，停止后自动拉回电脑';
+      $('#recScreenHint').textContent = r.woke
+        ? '屏幕原本是熄的，已自动点亮后开始录制；点「停止录屏」结束后自动拉回电脑。'
+        : '录制中，点「停止录屏」结束后自动拉回电脑，再点「下载 MP4」保存。';
       $('#btnScreenRec').disabled = true;
       $('#btnScreenRecStop').disabled = false;
       recScreenTick();
@@ -2985,6 +2989,7 @@
       toast('开始录屏', 'ok');
     } catch (e) {
       $('#btnScreenRec').disabled = false;
+      $('#btnScreenRec').textContent = '开始录屏';
       $('#recScreenState').textContent = '启动失败';
       toast('录屏失败：' + e.message, 'err');
     }
@@ -3020,8 +3025,10 @@
       r0.finishing = false;
       state.screenRec.running = false;
       $('#btnScreenRec').disabled = false;
+      $('#btnScreenRec').textContent = '开始录屏';
       $('#btnScreenRecStop').disabled = true;
-      $('#recScreenHint').textContent = '用手机的 screenrecord 录制成 mp4，最长 180 秒';
+      $('#recScreenHint').textContent =
+        '「开始录屏」在手机侧用 screenrecord 录 mp4（最长 180 秒），停止后自动拉回电脑，点上方「下载 MP4」保存。';
       stopScreenRecTimer();
     }
   }
@@ -3030,6 +3037,18 @@
     try {
       const d = await api('/api/screen/records');
       const items = d.items || [];
+      // 页头的「下载 MP4」始终指向最近一段，刷新页面后也能直接下
+      const dl = $('#recScreenDownload');
+      if (dl) {
+        if (items.length) {
+          dl.hidden = false;
+          dl.href = items[0].url;
+          dl.setAttribute('download', items[0].name);
+        } else {
+          dl.hidden = true;
+          dl.removeAttribute('href');
+        }
+      }
       $('#recScreenFiles').innerHTML = items.length
         ? items
             .slice(0, 6)
@@ -3483,7 +3502,9 @@
     recStartPoll();
     loadRecFiles();
     loadScreenRecList();
-    recScreenTick();
+    recScreenTick().then(() => {
+      if (state.screenRec.running) startScreenRecTimer();
+    });
     try {
       const meta = await api('/api/device/screen/meta');
       const smoothOpt = $('#castMode').querySelector('option[value="smooth"]');
