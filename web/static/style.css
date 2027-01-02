@@ -1107,27 +1107,29 @@ body.cast-full { overflow: hidden; }
 .sel-bar {
   position: fixed;
   left: 50%;
-  bottom: 22px;
+  bottom: 26px;
   transform: translateX(-50%);
   display: flex;
   align-items: center;
-  gap: 12px;
-  padding: 9px 12px 9px 16px;
+  gap: 18px;
+  padding: 14px 16px 14px 24px;
   border-radius: 999px;
   border: 1px solid var(--line);
-  background: rgba(18, 22, 30, 0.94);
-  box-shadow: 0 14px 34px rgba(0, 0, 0, 0.5);
+  background: rgba(18, 22, 30, 0.95);
+  box-shadow: 0 18px 44px rgba(0, 0, 0, 0.55);
   backdrop-filter: blur(12px);
   z-index: 60;
   animation: sel-bar-in 0.18s ease-out;
 }
 .sel-bar.hidden { display: none; }
 /* 选择栏出现时把 toast 抬高，避免两者叠在屏幕底部 */
-body.has-selbar .toast-wrap { bottom: 86px; transition: bottom 0.18s ease; }
+body.has-selbar .toast-wrap { bottom: 104px; transition: bottom 0.18s ease; }
 /* 底部选中操作栏浮在上面，加载更多的提示要抬高避让 */
-body.has-selbar .load-more { padding-bottom: 60px; }
-.sel-bar-count { font-size: 12.5px; font-variant-numeric: tabular-nums; white-space: nowrap; }
-.sel-bar-acts { display: flex; gap: 6px; }
+body.has-selbar .load-more { padding-bottom: 78px; }
+.sel-bar-count { font-size: 14px; font-weight: 600; color: #e8eef7; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.sel-bar-acts { display: flex; gap: 9px; }
+/* 底部操作栏里的按钮比表格里的小按钮放大一档，方便点 */
+.sel-bar .btn.sm { padding: 9px 16px; font-size: 13.5px; border-radius: 11px; }
 @keyframes sel-bar-in {
   from { opacity: 0; transform: translate(-50%, 10px); }
   to { opacity: 1; transform: translate(-50%, 0); }
