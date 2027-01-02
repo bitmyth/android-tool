@@ -27,6 +27,14 @@
   };
 
   // 毫秒 → 0:12 / 1:02:03（视频时长/进度用）
+  // 时间点（HH:MM:SS），注意 fmtClock 只用于“时长”
+  const clockOf = (v) => {
+    const t = v instanceof Date ? v : new Date(v);
+    if (isNaN(t.getTime())) return '--:--';
+    const pad = (x) => String(x).padStart(2, '0');
+    return `${pad(t.getHours())}:${pad(t.getMinutes())}:${pad(t.getSeconds())}`;
+  };
+
   const fmtClock = (ms) => {
     const total = Math.round((Number(ms) || 0) / 1000);
     if (total <= 0) return '--:--';
@@ -170,7 +178,7 @@
     photos: { bucket: '', offset: 0, total: 0, allTotal: 0, items: [], selected: new Set(), retry: 0, force: false, loading: false, info: new Map() },
     videos: { bucket: '', offset: 0, total: 0, allTotal: 0, items: [], buckets: [], retry: 0, force: false, loading: false, bytes: 0, durationSum: 0, playIndex: -1, selected: new Set() },
     files: { path: '/sdcard', entries: [], selected: new Set() },
-    apps: { filter: 'third', q: '' },
+    apps: { filter: 'third', q: '', selected: new Set() },
     logs: {
       buffer: 'main',
       level: 'I',
@@ -184,6 +192,12 @@
       shown: 0,
     },
     cast: { running: false, frames: 0, t0: 0, timer: null },
+    perf: { timer: 0, data: null },
+    storage: { path: '/sdcard', parent: '', total: 0, items: [] },
+    notif: { timer: 0, items: [], filter: 'all', q: '' },
+    traffic: { data: null, sort: 'total' },
+    screenRec: { running: false, timer: 0, limit: 180, last: null },
+    sync: null,
   };
 
   // 录制状态：rendered 是已渲染的行数，用于向服务端要增量
@@ -274,6 +288,10 @@
     apps: loadApps,
     logs: loadLogs,
     cast: loadCast,
+    perf: loadPerf,
+    storage: () => loadStorage(state.storage.path),
+    notif: loadNotifs,
+    traffic: loadTraffic,
   };
 
   function switchView(name) {
@@ -286,6 +304,10 @@
       loadRecFiles();
     }
     if (prev && prev.id === 'view-logs' && name !== 'logs') pauseLogStream(true); // 离开日志页停止拉日志
+    if (name !== 'perf') stopPerfTimer(); // 离开性能页就别再轮询了
+    if (name !== 'notif') stopNotifTimer();
+    if (name === 'perf' && state.loaded.perf) startPerfTimer();
+    if (name === 'notif' && state.loaded.notif) startNotifTimer();
     if (name === 'logs' && state.loaded.logs && !state.logs.running && state.current) startLogStream(); // 回到日志页继续
     if (name !== 'photos') document.body.classList.remove('has-selbar'); // 离开照片页收掉底部选择栏的偏移
     if (name === 'photos' && state.loaded.photos) {
@@ -321,6 +343,7 @@
       cards.innerHTML = `<div class="card" style="grid-column: span 2"><div class="card-label">读取失败</div><div class="card-sub">${esc(e.message)}</div></div>`;
       toast('读取系统信息失败：' + e.message, 'err');
     }
+    loadSyncState().catch(() => {});
   }
 
   function renderOverview(info) {
@@ -2014,29 +2037,30 @@
   // ---------- 应用 ----------
   async function loadApps() {
     if (!state.current) {
-      $('#appBody').innerHTML = '<tr><td colspan="4" class="empty">请先连接设备</td></tr>';
+      $('#appBody').innerHTML = '<tr><td colspan="5" class="empty">请先连接设备</td></tr>';
       return;
     }
-    $('#appBody').innerHTML = '<tr><td colspan="4" class="empty">读取中…</td></tr>';
+    $('#appBody').innerHTML = '<tr><td colspan="5" class="empty">读取中…</td></tr>';
     const params = new URLSearchParams({ filter: state.apps.filter, q: state.apps.q });
     try {
       const data = await api('/api/apps?' + params);
       $('#appSummary').textContent = `${data.total} 个应用`;
       renderApps(data.items);
     } catch (e) {
-      $('#appBody').innerHTML = `<tr><td colspan="4" class="empty">读取失败：${esc(e.message)}</td></tr>`;
+      $('#appBody').innerHTML = `<tr><td colspan="5" class="empty">读取失败：${esc(e.message)}</td></tr>`;
     }
   }
 
   function renderApps(items) {
     if (!items.length) {
-      $('#appBody').innerHTML = '<tr><td colspan="4" class="empty">没有匹配的应用</td></tr>';
+      $('#appBody').innerHTML = '<tr><td colspan="5" class="empty">没有匹配的应用</td></tr>';
       return;
     }
     $('#appBody').innerHTML = items
       .map(
         (a) => `
       <tr>
+        <td><input type="checkbox" class="app-pick" data-pkg="${esc(a.package)}" ${state.apps.selected.has(a.package) ? 'checked' : ''} /></td>
         <td class="mono"><span class="app-link" data-detail="${esc(a.package)}" title="${esc(a.package)}">${esc(a.package)}</span></td>
         <td class="muted">${a.versionCode || '—'}</td>
         <td>${a.system ? '<span class="tag">系统</span>' : '<span class="tag in">第三方</span>'}</td>
@@ -2050,6 +2074,7 @@
       </tr>`
       )
       .join('');
+    updateAppSel();
   }
 
   // 启动应用
@@ -2127,6 +2152,14 @@
   }
 
   $('#appBody').addEventListener('click', async (e) => {
+    const pick = e.target.closest('.app-pick');
+    if (pick) {
+      if (pick.checked) state.apps.selected.add(pick.dataset.pkg);
+      else state.apps.selected.delete(pick.dataset.pkg);
+      updateAppSel();
+      return;
+    }
+
     const launch = e.target.closest('[data-launch]');
     if (launch) return launchApp(launch.dataset.launch, launch);
 
@@ -2555,6 +2588,647 @@
     e.target.value = '';
   };
 
+
+  // ---------- 实时性能 ----------
+  const THERMAL_NAME = ['正常', '轻度', '中度', '严重', '危急', '紧急', '关机'];
+
+  function statBar(pct, invert) {
+    const v = Math.max(0, Math.min(100, pct || 0));
+    // invert 用于“越高越好”的指标（比如电量）：颜色按剩余量判断
+    const c = invert ? 100 - v : v;
+    const cls = c >= 85 ? 'danger' : c >= 65 ? 'warn' : '';
+    return `<div class="stat-bar ${cls}"><i style="width:${v.toFixed(1)}%"></i></div>`;
+  }
+
+  function startPerfTimer() {
+    stopPerfTimer();
+    if (!$('#perfAuto') || !$('#perfAuto').checked) return;
+    state.perf.timer = setInterval(() => {
+      if (!$('#view-perf').classList.contains('active')) return stopPerfTimer();
+      if (!$('#perfAuto').checked) return stopPerfTimer();
+      loadPerf(true);
+    }, 2000);
+  }
+
+  function stopPerfTimer() {
+    if (state.perf.timer) {
+      clearInterval(state.perf.timer);
+      state.perf.timer = 0;
+    }
+  }
+
+  async function loadPerf(silent) {
+    if (!state.current) {
+      $('#perfCards').innerHTML = '<div class="stat-card"><div class="label">设备</div><div class="value">未连接</div></div>';
+      $('#perfCoreGrid').innerHTML = '<p class="empty">暂无设备</p>';
+      $('#perfProcBody').innerHTML = '<tr><td colspan="4" class="empty">暂无设备</td></tr>';
+      return;
+    }
+    if (!$('#view-perf').classList.contains('active')) return;
+    if (!silent && !state.perf.data) {
+      $('#perfSummary').textContent = '读取中（并发 5 路 dumpsys，约 1s）…';
+    }
+    try {
+      const d = await api('/api/stats');
+      state.perf.data = d;
+      renderPerf(d);
+      state.loaded.perf = true;
+      if ($('#perfAuto').checked) startPerfTimer();
+    } catch (e) {
+      if (!silent) {
+        $('#perfSummary').textContent = '读取失败：' + e.message;
+        toast('读取性能失败：' + e.message, 'err');
+      }
+    }
+  }
+
+  function renderPerf(d) {
+    const b = d.battery || {};
+    const m = d.memory || {};
+    const cpu = d.cpuPercent || 0;
+    const memPct = d.memPercent || 0;
+    const hottest = (d.thermal || []).reduce((a, x) => (x.value > a ? x.value : a), 0);
+    const usedGb = ((m.usedKb || 0) / 1048576).toFixed(1);
+    const totalGb = ((m.totalKb || 0) / 1048576).toFixed(1);
+    const availGb = ((m.availableKb || 0) / 1048576).toFixed(1);
+
+    $('#perfSummary').innerHTML = `已开机 <b>${esc(d.uptime || '')}</b> · 负载 ${d.load1}/${d.load5}/${d.load15} · 采样 ${clockOf(new Date())}`;
+
+    $('#perfCards').innerHTML = `
+      <div class="stat-card">
+        <div class="label">CPU 占用</div>
+        <div class="value">${cpu.toFixed(1)}<small>%</small></div>
+        <div class="sub">${(d.cores || []).length} 个核心 · 采样 0.3s</div>
+        ${statBar(cpu)}
+      </div>
+      <div class="stat-card">
+        <div class="label">内存占用</div>
+        <div class="value">${usedGb}<small>/ ${totalGb} GB</small></div>
+        <div class="sub">可用 ${availGb} GB · ${(m.usedKb ? m.usedKb : 0).toLocaleString()} KB 已用</div>
+        ${statBar(memPct)}
+      </div>
+      <div class="stat-card">
+        <div class="label">最高温度</div>
+        <div class="value">${hottest ? hottest.toFixed(1) : '—'}<small>℃</small></div>
+        <div class="sub">热状态 ${esc(THERMAL_NAME[d.thermalStatus] || d.thermalStatus || '未知')} · ${(d.thermal || []).length} 个传感器</div>
+        ${statBar(Math.min(100, (hottest / 110) * 100))}
+      </div>
+      <div class="stat-card">
+        <div class="label">电池</div>
+        <div class="value">${b.level ?? '—'}<small>%</small></div>
+        <div class="sub">${esc(b.statusText || '')} · ${((b.temperature || 0) / 10).toFixed(1)}℃ · ${b.voltage || '—'} mV</div>
+        ${statBar(b.level || 0, true)}
+      </div>`;
+
+    $('#perfCores').textContent = `${(d.cores || []).length} 核`;
+    $('#perfCoreGrid').innerHTML = (d.cores || [])
+      .map((p, i) => `<div class="core"><b>CPU${i}</b><span>${p.toFixed(0)}%</span>${statBar(p)}</div>`)
+      .join('') || '<p class="empty">无数据</p>';
+
+    $('#perfThermalStatus').textContent = THERMAL_NAME[d.thermalStatus] || '';
+    $('#perfThermal').innerHTML = (d.thermal || [])
+      .map((t) => {
+        const cls = t.value >= 80 ? 'burning' : t.value >= 60 ? 'hot' : '';
+        return `<span class="chip ${cls}"><b>${esc(t.name)}</b> ${t.value.toFixed(1)}℃</span>`;
+      })
+      .join('') || '<span class="muted">该机型没有暴露温度传感器</span>';
+
+    const procs = (d.processes || []).filter((x) => !/^(top|sleep)\b/.test(x.name));
+    $('#perfProcBody').innerHTML = procs
+      .map(
+        (x) => `<tr>
+          <td class="mono muted">${x.pid}</td>
+          <td class="mono ellipsis" title="${esc(x.name)}">${esc(x.name)}</td>
+          <td>${x.cpu.toFixed(1)}%</td>
+          <td>${x.mem.toFixed(1)}%</td>
+        </tr>`
+      )
+      .join('') || '<tr><td colspan="4" class="empty">没有进程数据</td></tr>';
+  }
+
+  // ---------- 目录体积 ----------
+  async function loadStorage(path, force) {
+    if (!state.current) {
+      $('#duList').innerHTML = '<p class="empty">请先连接设备</p>';
+      return;
+    }
+    path = path || state.storage.path || '/sdcard';
+    $('#storageSummary').textContent = force ? '正在重新统计…' : '正在统计（整棵树大约要几秒）…';
+    $('#duList').innerHTML = '<p class="empty">正在统计…</p>';
+    try {
+      const q = new URLSearchParams({ path });
+      if (force) q.set('force', '1');
+      const d = await api('/api/storage/du?' + q.toString());
+      state.storage.path = d.path || path;
+      state.storage.parent = d.parent || '';
+      state.storage.total = d.totalBytes || 0;
+      state.storage.items = (d.items || []).slice().sort((a, b) => b.bytes - a.bytes);
+      state.loaded.storage = true;
+      renderStorage(d);
+    } catch (e) {
+      $('#storageSummary').textContent = '统计失败：' + e.message;
+      $('#duList').innerHTML = `<p class="empty">${esc(e.message)}</p>`;
+    }
+  }
+
+  function renderStorage(d) {
+    const items = state.storage.items;
+    const total = state.storage.total || items.reduce((n, x) => n + x.bytes, 0);
+    const dirCnt = items.filter((x) => x.dir).length;
+    $('#storageSummary').innerHTML = `共 <b>${fmtBytes(total)}</b> · ${items.length} 项（${dirCnt} 个目录）· ${
+      d && d.cached ? '缓存结果（60 秒内）' : '刚统计'
+    }`;
+
+    const crumbs = [`<span class="crumb" data-path="/sdcard">存储根目录</span>`];
+    const rel = (state.storage.path || '/sdcard').replace(/^\/sdcard/, '');
+    let acc = '/sdcard';
+    rel.split('/').filter(Boolean).forEach((seg) => {
+      acc += '/' + seg;
+      crumbs.push(`<span class="muted">/</span><span class="crumb" data-path="${acc}">${esc(seg)}</span>`);
+    });
+    $('#storageCrumbs').innerHTML = crumbs.join(' ');
+    $('#btnStorageUp').disabled = !state.storage.parent;
+
+    if (!items.length) {
+      $('#duList').innerHTML = '<p class="empty">这一层没有可读的子项</p>';
+      return;
+    }
+    const max = items[0].bytes || 1;
+    $('#duList').innerHTML = items
+      .map((x) => {
+        const pct = Math.max(1.2, (x.bytes / max) * 100);
+        const share = total ? ((x.bytes / total) * 100).toFixed(1) : '0';
+        return `<div class="du-row ${x.dir ? 'dir' : ''}" ${x.dir ? `data-path="${esc(x.path)}"` : ''}>
+          <span class="muted">${x.dir ? '▸' : '·'}</span>
+          <div class="du-name"><span class="nm" title="${esc(x.path)}">${esc(x.name)}</span></div>
+          <div class="du-share">${share}%</div>
+          <div class="du-bar"><i style="width:${pct.toFixed(1)}%"></i></div>
+          <div class="du-size">${fmtBytes(x.bytes)}</div>
+        </div>`;
+      })
+      .join('');
+  }
+
+  // ---------- 通知中心 ----------
+  function startNotifTimer() {
+    stopNotifTimer();
+    if (!$('#notifAuto') || !$('#notifAuto').checked) return;
+    state.notif.timer = setInterval(() => {
+      if (!$('#view-notif').classList.contains('active')) return stopNotifTimer();
+      if (!$('#notifAuto').checked) return stopNotifTimer();
+      loadNotifs(true);
+    }, 5000);
+  }
+
+  function stopNotifTimer() {
+    if (state.notif.timer) {
+      clearInterval(state.notif.timer);
+      state.notif.timer = 0;
+    }
+  }
+
+  async function loadNotifs(silent) {
+    if (!state.current) {
+      $('#notifList').innerHTML = '<p class="empty">请先连接设备</p>';
+      return;
+    }
+    if (!$('#view-notif').classList.contains('active')) return;
+    if (!silent) $('#notifList').innerHTML = '<p class="empty">读取中…</p>';
+    try {
+      const d = await api('/api/notifications');
+      state.notif.items = d.items || [];
+      state.notif.allCount = d.allCount || 0;
+      state.notif.collectedAt = d.collectedAt;
+      state.loaded.notif = true;
+      renderNotifs();
+      const badge = $('#badgeNotif');
+      if (badge) {
+        const n = state.notif.items.length;
+        badge.hidden = !n;
+        badge.textContent = n > 99 ? '99+' : String(n);
+      }
+      if ($('#notifAuto').checked) startNotifTimer();
+    } catch (e) {
+      if (!silent) {
+        $('#notifSummary').textContent = '读取失败：' + e.message;
+        $('#notifList').innerHTML = `<p class="empty">${esc(e.message)}</p>`;
+      }
+    }
+  }
+
+  function notifVisual(item) {
+    if (item._vis) return item._vis;
+    const pkg = item.package || '';
+    const pick = (re) => (item[re] || '').match(new RegExp(re))?.[0];
+    const short = pkg.split('.').pop() || '?';
+    const t = (item.title || '').trim();
+    item._vis = {
+      // 中文应用标题首字比包名末段更有辨识度
+      letter: (/[\u4e00-\u9fa5]/.test(t) ? t : short).slice(0, 1).toUpperCase(),
+    };
+    return item._vis;
+  }
+
+  function renderNotifs() {
+    const f = state.notif.filter;
+    const q = state.notif.q.trim().toLowerCase();
+    const all = state.notif.items || [];
+    let items = all;
+    if (f === 'clearable') items = items.filter((x) => !x.ongoing);
+    if (f === 'ongoing') items = items.filter((x) => x.ongoing);
+    if (q) items = items.filter((x) => `${x.package} ${x.title} ${x.text}`.toLowerCase().includes(q));
+
+    $('#notifSummary').innerHTML = `当前 <b>${all.length}</b> 条通知（系统中共 ${
+      state.notif.allCount || all.length
+    } 条）· ${all.length ? '采集于 ' + clockOf(state.notif.collectedAt) : '—'}`;
+    $('#notifCount').textContent = `${items.length} / ${all.length}`;
+
+    if (!items.length) {
+      $('#notifList').innerHTML = '<p class="empty">没有匹配的通知</p>';
+      return;
+    }
+    $('#notifList').innerHTML = items
+      .map((x) => {
+        const v = notifVisual(x);
+        const when = x.when ? clockOf(x.when) : '';
+        return `<div class="notif-item" data-key="${esc(x.key)}">
+          <div class="notif-avatar">${esc(v.letter)}</div>
+          <div class="notif-main">
+            <div class="notif-title">${esc(x.title || x.package)}</div>
+            ${x.text ? `<div class="notif-text">${esc(x.text)}</div>` : ''}
+            <div class="notif-tag">${esc(x.package)}${x.channel ? ' · ' + esc(x.channel) : ''}</div>
+          </div>
+          <div class="notif-meta">${when}</div>
+          <div class="notif-meta"><span class="notif-tag ${x.ongoing ? 'tag-ongoing' : ''}">${
+            x.ongoing ? '常驻' : '普通'
+          }</span></div>
+        </div>`;
+      })
+      .join('');
+  }
+
+  // ---------- 流量 ----------
+  async function loadTraffic() {
+    if (!state.current) {
+      $('#trafficBody').innerHTML = '<tr><td colspan="5" class="empty">请先连接设备</td></tr>';
+      return;
+    }
+    $('#trafficBody').innerHTML = '<tr><td colspan="5" class="empty">读取中…</td></tr>';
+    try {
+      const d = await api('/api/net/usage');
+      state.traffic.data = d;
+      state.loaded.traffic = true;
+      renderTraffic();
+    } catch (e) {
+      $('#trafficSummary').textContent = '读取失败：' + e.message;
+      $('#trafficBody').innerHTML = `<tr><td colspan="5" class="empty">${esc(e.message)}</td></tr>`;
+    }
+  }
+
+  function renderTraffic() {
+    const d = state.traffic.data;
+    if (!d) return;
+    const sort = state.traffic.sort;
+    const key = sort === 'rx' ? 'rx' : sort === 'tx' ? 'tx' : null;
+    const apps = (d.apps || []).slice().sort((a, b) => (key ? b[key] - a[key] : b.rx + b.tx - (a.rx + a.tx)));
+    const max = apps.length ? Math.max(...apps.map((a) => a.rx + a.tx)) || 1 : 1;
+    const grand = d.totalRx + d.totalTx || 1;
+
+    $('#trafficSummary').innerHTML = `自开机累计 · 采集于 ${clockOf(d.collectedAt)} · ${
+      (d.ifaces || []).length
+    } 个网络接口 · ${d.appCount || apps.length} 个应用有流量`;
+
+    $('#trafficTotal').innerHTML = `
+      <div><b>${fmtBytes(d.totalRx)}</b>总下行</div>
+      <div><b>${fmtBytes(d.totalTx)}</b>总上行</div>
+      <div><b>${fmtBytes(d.wifiRx)}</b>WiFi 下行</div>
+      <div><b>${fmtBytes(d.wifiTx)}</b>WiFi 上行</div>
+      <div><b>${fmtBytes(d.mobileRx)}</b>移动下行</div>
+      <div><b>${fmtBytes(d.mobileTx)}</b>移动上行</div>`;
+
+    $('#trafficBody').innerHTML = apps
+      .slice(0, 120)
+      .map((a) => {
+        const sum = a.rx + a.tx;
+        const pct = (sum / grand) * 100;
+        return `<tr>
+          <td class="mono ellipsis" title="${esc(a.package || '')}">${esc(a.name || a.package || '未知')}</td>
+          <td class="muted">${a.uid}</td>
+          <td>${fmtBytes(a.rx)}</td>
+          <td>${fmtBytes(a.tx)}</td>
+          <td><div class="traffic-bar" title="${pct.toFixed(2)}%"><i style="width:${Math.max(
+          1,
+          (sum / max) * 100
+        )}%"></i></div></td>
+        </tr>`;
+      })
+      .join('') || '<tr><td colspan="5" class="empty">没有流量数据</td></tr>';
+  }
+
+  // ---------- 屏幕录制 ----------
+  function recScreenTick() {
+    return api('/api/device/screen/record/state')
+      .then((st) => {
+        const r = state.screenRec;
+        r.running = !!st.running;
+        if (st.remote) r.remote = st.remote;
+        if (!st.running) {
+          stopScreenRecTimer();
+          if (r.wasRunning && !r.finishing) {
+            r.wasRunning = false;
+            finishScreenRec(); // 到时限自动停了，直接保存
+          }
+          return;
+        }
+        r.wasRunning = true;
+        const sec = Math.floor((st.elapsedMs || 0) / 1000);
+        const lim = st.limitSec || r.limit || 180;
+        const mmss = (x) => `${Math.floor(x / 60)}:${String(Math.floor(x % 60)).padStart(2, '0')}`;
+        $('#recScreenState').innerHTML = `<span class="rec-dot"></span>录制中 ${mmss(sec)} / ${mmss(lim)}`;
+        $('#btnScreenRec').disabled = true;
+        $('#btnScreenRecStop').disabled = false;
+      })
+      .catch(() => {});
+  }
+
+  function startScreenRecTimer() {
+    stopScreenRecTimer();
+    state.screenRec.timer = setInterval(() => {
+      if (!$('#view-cast').classList.contains('active')) return stopScreenRecTimer();
+      if (!state.screenRec.running) return stopScreenRecTimer();
+      recScreenTick();
+    }, 1000);
+  }
+
+  function stopScreenRecTimer() {
+    if (state.screenRec.timer) {
+      clearInterval(state.screenRec.timer);
+      state.screenRec.timer = 0;
+    }
+  }
+
+  async function startScreenRec() {
+    if (!state.current) return toast('请先连接设备', 'err');
+    $('#btnScreenRec').disabled = true;
+    $('#recScreenState').textContent = '正在启动…';
+    try {
+      const r = await postJSON('/api/device/screen/record/start', { limit: 180, bitrate: 8000000 });
+      state.screenRec.running = true;
+      state.screenRec.wasRunning = true;
+      state.screenRec.limit = r.limitSec || 180;
+      state.screenRec.remote = r.remote || '';
+      $('#recScreenHint').textContent = r.woke ? '屏幕原本是熄的，已自动点亮后开始录制' : '录制中，停止后自动拉回电脑';
+      $('#btnScreenRec').disabled = true;
+      $('#btnScreenRecStop').disabled = false;
+      recScreenTick();
+      startScreenRecTimer();
+      toast('开始录屏', 'ok');
+    } catch (e) {
+      $('#btnScreenRec').disabled = false;
+      $('#recScreenState').textContent = '启动失败';
+      toast('录屏失败：' + e.message, 'err');
+    }
+  }
+
+  async function finishScreenRec() {
+    const r0 = state.screenRec;
+    if (r0.finishing) return; // 轮询和点击可能同时触发，只认一次
+    r0.finishing = true;
+    r0.wasRunning = false;
+    stopScreenRecTimer();
+    $('#btnScreenRecStop').disabled = true;
+    $('#recScreenState').textContent = '正在保存…';
+    try {
+      const r = await postJSON('/api/device/screen/record/stop', {});
+      if (!r.size) {
+        $('#recScreenState').textContent = '录制文件为空';
+        toast('录制文件为空，可能录得太短', 'err');
+      } else {
+        state.screenRec.last = r;
+        $('#recScreenState').textContent = `已保存 ${r.name}（${fmtBytes(r.size)}）`;
+        const a = $('#recScreenDownload');
+        a.hidden = false;
+        a.href = r.url;
+        a.setAttribute('download', r.name);
+        toast(`录屏已保存（${fmtBytes(r.size)}）`, 'ok');
+      }
+      loadScreenRecList();
+    } catch (e) {
+      $('#recScreenState').textContent = '保存失败';
+      toast('保存录屏失败：' + e.message, 'err');
+    } finally {
+      r0.finishing = false;
+      state.screenRec.running = false;
+      $('#btnScreenRec').disabled = false;
+      $('#btnScreenRecStop').disabled = true;
+      $('#recScreenHint').textContent = '用手机的 screenrecord 录制成 mp4，最长 180 秒';
+      stopScreenRecTimer();
+    }
+  }
+
+  async function loadScreenRecList() {
+    try {
+      const d = await api('/api/screen/records');
+      const items = d.items || [];
+      $('#recScreenFiles').innerHTML = items.length
+        ? items
+            .slice(0, 6)
+            .map(
+              (f) =>
+                `<div class="rec-file"><span class="muted">${esc(f.name)}</span><span class="muted">${fmtBytes(
+                  f.size
+                )}</span><a class="link" href="${f.url}" download="${esc(f.name)}" target="_blank">下载</a></div>`
+            )
+            .join('')
+        : '';
+    } catch (e) {
+      /* 忽略 */
+    }
+  }
+
+  // ---------- APK 批量提取 ----------
+  function updateAppSel() {
+    const n = state.apps.selected.size;
+    const all = $('#appSelectAll');
+    const rows = $$('#appBody .app-pick');
+    if (all) {
+      all.checked = rows.length > 0 && rows.every((c) => c.checked);
+      all.indeterminate = !all.checked && rows.some((c) => c.checked);
+    }
+    $('#btnExtractApk').textContent = n ? `提取所选 APK（${n}）` : '提取所选 APK';
+  }
+
+  async function extractApks() {
+    const pkgs = [...state.apps.selected];
+    if (!pkgs.length) return toast('先勾选要提取的应用', 'err');
+    Modal.open(`提取 APK（${pkgs.length} 个）`);
+    Modal.log('开始提取：' + pkgs.join(', '));
+    Modal.progress(0, 100);
+    const ctl = new AbortController();
+    Modal.setController(() => ctl.abort());
+    try {
+      await streamNDJSON(
+        '/api/apps/apks',
+        { method: 'POST', body: JSON.stringify({ packages: pkgs }) },
+        (ev) => {
+          if (ev.type === 'log') Modal.log(ev.message);
+          if (ev.type === 'progress') Modal.progress(ev.done, ev.total, ev.message);
+          if (ev.type === 'done') {
+            const r = ev.result || {};
+            Modal.progress(r.total || 0, r.total || 0);
+            Modal.result(
+              `完成：${r.files || 0} 个文件，共 ${fmtBytes(r.size || 0)}${
+                r.failed && r.failed.length ? `，失败 ${r.failed.length}` : ''
+              }<br><span class="muted">保存到 ${esc(r.dir || '')}</span>`
+            );
+          }
+        },
+        ctl.signal
+      );
+    } catch (e) {
+      if (e.name !== 'AbortError') Modal.log('出错：' + e.message);
+      else Modal.log('已停止');
+    }
+  }
+
+  // ---------- 增量同步 ----------
+  async function loadSyncState() {
+    if (!state.current) {
+      $('#syncLast').textContent = '请先连接设备';
+      return;
+    }
+    try {
+      const d = await api('/api/sync/state');
+      state.sync = d;
+      const fmt = (sec) => {
+        if (!sec) return '尚未同步';
+        const d = new Date(sec * 1000);
+        const p = (x) => String(x).padStart(2, '0');
+        return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+      };
+      $('#syncLast').textContent = `上次同步 ${fmt(d.lastRun ? Date.parse(d.lastRun) / 1000 : 0)}`;
+      $('#syncNewPhotos').textContent = d.newPhotos ?? '—';
+      $('#syncNewVideos').textContent = d.newVideos ?? '—';
+      $('#syncHint').textContent = `照片同步点 ${fmt(d.photosAt)} · 视频同步点 ${fmt(d.videosAt)} · 库里现有 ${
+        d.totalPhotos || 0
+      } 张照片 / ${d.totalVideos || 0} 个视频`;
+    } catch (e) {
+      $('#syncLast').textContent = '读取失败：' + e.message;
+    }
+  }
+
+  async function runSync(kind) {
+    if (!state.current) return toast('请先连接设备', 'err');
+    const label = kind === 'photos' ? '拉取新增照片' : kind === 'videos' ? '拉取新增视频' : '拉取新增照片和视频';
+    Modal.open(label);
+    Modal.log('扫描媒体库（强制重扫，能看到刚拍的）…');
+    Modal.progress(0, 100);
+    const ctl = new AbortController();
+    Modal.setController(() => ctl.abort());
+    try {
+      await streamNDJSON(
+        '/api/sync/run',
+        { method: 'POST', body: JSON.stringify({ photos: kind !== 'videos', videos: kind !== 'photos' }) },
+        (ev) => {
+          if (ev.type === 'log') Modal.log(ev.message);
+          if (ev.type === 'progress') Modal.progress(ev.done, ev.total, ev.message);
+          if (ev.type === 'done') {
+            const r = ev.result || {};
+            Modal.progress(r.total || 0, r.total || 0);
+            Modal.result(
+              `新增照片 ${r.photoCount || 0} 张、视频 ${r.videoCount || 0} 个${
+                r.failed && r.failed.length ? `，失败 ${r.failed.length}` : ''
+              }<br><span class="muted">保存到 ${esc(r.dir || '—')}</span>`
+            );
+            loadSyncState();
+          }
+        },
+        ctl.signal
+      );
+    } catch (e) {
+      if (e.name !== 'AbortError') Modal.log('出错：' + e.message);
+      else Modal.log('已停止');
+    }
+  }
+
+
+  // ---------- 新功能的事件绑定 ----------
+  $('#btnPerfReload').onclick = () => loadPerf(false);
+  $('#perfAuto').onchange = () => {
+    if ($('#perfAuto').checked) {
+      startPerfTimer();
+      loadPerf(true);
+    } else stopPerfTimer();
+  };
+
+  $('#btnStorageUp').onclick = () => {
+    if (state.storage.parent) loadStorage(state.storage.parent, true);
+  };
+  $('#btnStorageRefresh').onclick = () => loadStorage(state.storage.path, true);
+  $('#storageCrumbs').addEventListener('click', (e) => {
+    const c = e.target.closest('.crumb');
+    if (c) loadStorage(c.dataset.path, true);
+  });
+  $('#duList').addEventListener('click', (e) => {
+    const r = e.target.closest('.du-row.dir');
+    if (r && r.dataset.path) loadStorage(r.dataset.path, true);
+  });
+
+  $('#btnNotifReload').onclick = () => loadNotifs(false);
+  $('#notifAuto').onchange = () => {
+    if ($('#notifAuto').checked) {
+      startNotifTimer();
+      loadNotifs(true);
+    } else stopNotifTimer();
+  };
+  $('#notifSearch').addEventListener(
+    'input',
+    debounce((e) => {
+      state.notif.q = e.target.value;
+      renderNotifs();
+    }, 200)
+  );
+  $('#notifFilter').addEventListener('click', (e) => {
+    const b = e.target.closest('.seg');
+    if (!b) return;
+    $$('#notifFilter .seg').forEach((x) => x.classList.toggle('active', x === b));
+    state.notif.filter = b.dataset.filter;
+    renderNotifs();
+  });
+
+  $('#btnTrafficReload').onclick = loadTraffic;
+  $('#trafficSort').onchange = (e) => {
+    state.traffic.sort = e.target.value;
+    renderTraffic();
+  };
+
+  $('#btnScreenRec').onclick = startScreenRec;
+  $('#btnScreenRecStop').onclick = finishScreenRec;
+
+  $('#appSelectAll').onchange = (e) => {
+    $$('#appBody .app-pick').forEach((c) => {
+      c.checked = e.target.checked;
+      if (c.checked) state.apps.selected.add(c.dataset.pkg);
+      else state.apps.selected.delete(c.dataset.pkg);
+    });
+    updateAppSel();
+  };
+  $('#btnExtractApk').onclick = extractApks;
+
+  $('#btnSyncRun').onclick = () => runSync('both');
+  $('#btnSyncPhotos').onclick = () => runSync('photos');
+  $('#btnSyncVideos').onclick = () => runSync('videos');
+  $('#btnSyncReset').onclick = async () => {
+    if (!confirm('清空同步点？下次会当作全量重新拉一次照片和视频。')) return;
+    try {
+      await postJSON('/api/sync/reset', {});
+      toast('已重置同步点', 'ok');
+      loadSyncState();
+    } catch (e) {
+      toast('重置失败：' + e.message, 'err');
+    }
+  };
+
   // ---------- 手机日志（logcat） ----------
   const LOG_LEVEL_NAME = { V: 'V', D: 'D', I: 'I', W: 'W', E: 'E', F: 'F', A: 'A', S: 'S' };
 
@@ -2808,6 +3482,8 @@
     recSync();
     recStartPoll();
     loadRecFiles();
+    loadScreenRecList();
+    recScreenTick();
     try {
       const meta = await api('/api/device/screen/meta');
       const smoothOpt = $('#castMode').querySelector('option[value="smooth"]');

@@ -51,6 +51,17 @@ type Server struct {
 	callsCache []adb.Call
 	callsAt    time.Time
 
+	// duCache 缓存目录体积统计（du 扫整棵树要好几秒）
+	duMu    sync.Mutex
+	duCache map[string]duEntry
+
+	// uidCache 缓存 uid → 包名 映射，流量页翻页时不用反复 pm list
+	uidMu    sync.Mutex
+	uidCache uidMapEntry
+
+	// screenRec 当前屏幕录制状态
+	screenRec *screenRec
+
 	mux *http.ServeMux
 }
 
@@ -67,6 +78,8 @@ func New(a *adb.ADB, cfg Config) *Server {
 		screenSem: make(chan struct{}, 1),
 		rec:       &recorder{},
 		replaySem: make(chan struct{}, 1),
+		duCache:   map[string]duEntry{},
+		screenRec: &screenRec{},
 		mux:       http.NewServeMux(),
 	}
 	s.routes()
@@ -148,6 +161,23 @@ func (s *Server) routes() {
 	m.HandleFunc("POST /api/apps/stop", s.handleAppStop)
 	m.HandleFunc("POST /api/apps/install", s.handleInstall)
 	m.HandleFunc("POST /api/apps/uninstall", s.handleUninstall)
+
+	m.HandleFunc("GET /api/stats", s.handleStats)
+	m.HandleFunc("GET /api/storage/du", s.handleStorageDU)
+	m.HandleFunc("GET /api/notifications", s.handleNotifications)
+	m.HandleFunc("GET /api/net/usage", s.handleNetUsage)
+
+	m.HandleFunc("POST /api/apps/apks", s.handleAPKExtract)
+
+	m.HandleFunc("POST /api/device/screen/record/start", s.handleScreenRecStart)
+	m.HandleFunc("GET /api/device/screen/record/state", s.handleScreenRecState)
+	m.HandleFunc("POST /api/device/screen/record/stop", s.handleScreenRecStop)
+	m.HandleFunc("GET /api/screen/records", s.handleScreenRecords)
+	m.HandleFunc("GET /api/screen/record/file", s.handleScreenRecordFile)
+
+	m.HandleFunc("GET /api/sync/state", s.handleSyncState)
+	m.HandleFunc("POST /api/sync/run", s.handleSyncRun)
+	m.HandleFunc("POST /api/sync/reset", s.handleSyncReset)
 
 	m.HandleFunc("POST /api/collect", s.handleCollect)
 	m.HandleFunc("POST /api/system/reveal", s.handleReveal)
