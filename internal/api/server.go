@@ -20,6 +20,7 @@ import (
 type Config struct {
 	DataDir string
 	Version string
+	Addr    string // 监听地址，封面兜底抽帧时要用它拼本机回环 URL
 }
 
 // Server 持有所有依赖并暴露 HTTP 路由。
@@ -32,6 +33,8 @@ type Server struct {
 
 	// thumbSem 限制同时从手机拉取图片解码的并发数，避免拖垮无线链路
 	thumbSem chan struct{}
+	// coverSem 视频封面专用的并发闸门，和照片缩略图分开，翻视频列表时不会把照片页挤住
+	coverSem chan struct{}
 
 	// screenSem 保证同一时刻只有一路投屏在截屏
 	screenSem chan struct{}
@@ -60,6 +63,7 @@ func New(a *adb.ADB, cfg Config) *Server {
 		thumbs:    thumb.New(filepath.Join(cfg.DataDir, "cache", "thumbs")),
 		cfg:       cfg,
 		thumbSem:  make(chan struct{}, 4),
+		coverSem:  make(chan struct{}, 8),
 		screenSem: make(chan struct{}, 1),
 		rec:       &recorder{},
 		replaySem: make(chan struct{}, 1),
@@ -126,6 +130,7 @@ func (s *Server) routes() {
 	m.HandleFunc("GET /api/media/info", s.handleMediaInfo)
 	m.HandleFunc("POST /api/media/delete", s.handleMediaDelete)
 	m.HandleFunc("GET /api/media/videos", s.handleVideos)
+	m.HandleFunc("GET /api/media/video/cover", s.handleVideoCover)
 	m.HandleFunc("GET /api/media/video/stream", s.handleVideoStream)
 	m.HandleFunc("POST /api/media/video/pull", s.handleVideoPull)
 

@@ -1532,11 +1532,21 @@
     sel.value = cur;
   }
 
+  // 视频封面地址：优先按媒体库 id 取系统缩略图，没有 id 时才回退到按路径抽帧
+  function videoCoverUrl(it, width) {
+    const q = [`w=${width || 480}`];
+    if (it.id) q.push('id=' + it.id);
+    if (it.path) q.push('path=' + encodeURIComponent(it.path));
+    q.push('v=' + (it.mtime || 0));
+    return '/api/media/video/cover?' + q.join('&');
+  }
+
   function videoCard(it, i) {
     const res = it.width && it.height ? ` · ${it.width}×${it.height}` : '';
     return `
         <div class="video-card" data-index="${i}" title="${esc(it.path)}">
-          <div class="vc-thumb">
+          <div class="vc-thumb loading">
+            <img class="vc-cover" src="${videoCoverUrl(it, 480)}" alt="" loading="lazy" decoding="async" />
             <span class="vc-play"></span>
             <em class="vc-dur">${fmtClock(it.duration)}</em>
           </div>
@@ -1586,6 +1596,8 @@
         <div class="wide"><span>路径</span><b class="path" title="${esc(it.path)}">${esc(it.path)}</b></div>
       </div>`;
     const v = $('#videoPlayer');
+    // 用列表里已缓存过的 480 封面当 poster：浏览器直接命中缓存，点开就不再是黑屏
+    v.poster = videoCoverUrl(it, 480);
     $('#videoError').hidden = true;
     $('#videoLoading').hidden = false;
     $('#videoLoadingText').textContent = '正在从手机读取…';
@@ -1598,6 +1610,7 @@
     const v = $('#videoPlayer');
     v.pause();
     v.removeAttribute('src');
+    v.removeAttribute('poster');
     v.load();
     $('#videoModal').classList.add('hidden');
     state.videos.playIndex = -1;
@@ -2240,6 +2253,32 @@
     state.videos.bucket = e.target.value;
     loadVideos(true);
   };
+  // 封面加载完成淡入；失败则保留渐变底 + 播放按钮，不留破图
+  $('#videoGrid').addEventListener(
+    'load',
+    (e) => {
+      if (!e.target.classList || !e.target.classList.contains('vc-cover')) return;
+      e.target.classList.add('in');
+      const box = e.target.closest('.vc-thumb');
+      if (box) box.classList.remove('loading');
+    },
+    true
+  );
+  $('#videoGrid').addEventListener(
+    'error',
+    (e) => {
+      const img = e.target;
+      if (!img.classList || !img.classList.contains('vc-cover')) return;
+      const box = img.closest('.vc-thumb');
+      if (box) {
+        box.classList.remove('loading');
+        box.classList.add('no-cover');
+      }
+      img.remove();
+    },
+    true
+  );
+
   $('#videoGrid').addEventListener('click', (e) => {
     const card = e.target.closest('.video-card');
     if (card) openVideo(Number(card.dataset.index));

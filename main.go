@@ -46,7 +46,7 @@ func main() {
 		log.Printf("警告: %v", err)
 	}
 
-	srv := api.New(client, api.Config{DataDir: absData, Version: version})
+	srv := api.New(client, api.Config{DataDir: absData, Version: version, Addr: *addr})
 	static, err := web.Handler()
 	if err != nil {
 		log.Fatalf("加载前端资源失败: %v", err)

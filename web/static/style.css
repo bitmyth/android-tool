@@ -399,7 +399,51 @@ input[type="checkbox"] { accent-color: var(--accent); width: 14px; height: 14px;
   background: linear-gradient(135deg, #1b2735 0%, #101821 60%, #16202c 100%);
   display: flex; align-items: center; justify-content: center;
 }
+/* 封面还在路上时的流光占位，避免快速滚动时一片死黑看起来像加载失败 */
+.vc-thumb.loading {
+  background-image: linear-gradient(100deg, #141d28 0%, #202d3d 42%, #141d28 84%);
+  background-size: 220% 100%;
+  animation: vcShimmer 1.3s linear infinite;
+}
+@keyframes vcShimmer {
+  from { background-position: 120% 0; }
+  to { background-position: -120% 0; }
+}
+.vc-thumb.no-cover { animation: none; }
+.vc-cover {
+  position: absolute; inset: 0;
+  width: 100%; height: 100%;
+  object-fit: cover;
+  opacity: 0;
+  transition: opacity .28s ease, transform .4s ease;
+}
+.vc-cover.in { opacity: 1; }
+.video-card:hover .vc-cover.in { transform: scale(1.035); }
+.vc-thumb:not(.no-cover)::after {
+  content: '';
+  position: absolute; inset: 0;
+  background: linear-gradient(180deg, rgba(6, 10, 15, 0.05) 40%, rgba(6, 10, 15, 0.55) 100%);
+  pointer-events: none;
+}
+.vc-thumb:not(.no-cover)::before {
+  content: '';
+  position: absolute; left: 50%; top: 50%;
+  width: 38px; height: 38px; margin: -19px 0 0 -19px;
+  border-radius: 50%;
+  background: rgba(6, 10, 15, 0.42);
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  backdrop-filter: blur(2px);
+  z-index: 1;
+  transition: background .15s, border-color .15s, transform .15s;
+}
+.video-card:hover .vc-thumb:not(.no-cover)::before {
+  background: rgba(6, 10, 15, 0.6);
+  border-color: rgba(77, 141, 255, 0.75);
+  transform: scale(1.06);
+}
 .vc-play {
+  position: relative;
+  z-index: 2;
   width: 0; height: 0;
   border-left: 16px solid rgba(231, 237, 245, 0.82);
   border-top: 10px solid transparent;
@@ -410,7 +454,7 @@ input[type="checkbox"] { accent-color: var(--accent); width: 14px; height: 14px;
 }
 .video-card:hover .vc-play { border-left-color: var(--accent); }
 .vc-dur {
-  position: absolute; right: 8px; bottom: 8px;
+  position: absolute; right: 8px; bottom: 8px; z-index: 3;
   font-style: normal; font-size: 11.5px; font-variant-numeric: tabular-nums;
   padding: 2px 6px; border-radius: 5px;
   background: rgba(6, 10, 15, 0.78); color: #dfe7f2;

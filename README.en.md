@@ -17,7 +17,7 @@ Frontend code (`web/static`) is kept completely separate from the Go code and is
 | Overview | Device model, Android version, all system properties, battery (level/temperature/voltage/charging state), storage usage, memory, screen size and density, uptime, CPU cores; one-click screenshot of whatever is on the phone screen |
 | SMS | Read every message (inbox / sent / all), search by number or content, export to CSV (Excel-friendly, with BOM) or JSON |
 | Photos | Scan every image under DCIM, Pictures, Screenshots and Download; server-side thumbnail generation with disk cache; filter by album, full-screen preview with zoom and pan (switching to the previous/next photo shows a spinner with load progress, neighbours are prefetched, failures can be retried), full photo details (dimensions, file attributes, complete EXIF, GPS location with map links), drag-select with the mouse, infinite scroll at the bottom of the grid, delete one or many photos, batch pull to the computer (original folder structure preserved), plus a floating action bar at the bottom once photos are selected ("N selected" / download to computer / delete / cancel) |
-| Videos | List every video from the phone's media store (path, duration, resolution, size, folder; falls back to a directory scan when MediaStore is unavailable), filter by folder with totals (count, size, duration), infinite scroll, click a card to stream it right in the browser (seeking works because the server answers `Range` by reading only the needed bytes with `tail -c`), full metadata in the player, pull one or all videos to the computer (original folder structure preserved), and a graceful fallback with a download link for formats the browser cannot play (HEVC, MKV) |
+| Videos | List every video from the phone's media store (path, duration, resolution, size, folder; falls back to a directory scan when MediaStore is unavailable), filter by folder with totals (count, size, duration), infinite scroll, each card shows a real cover frame (fetched from the phone's media store thumbnail), click a card to stream it right in the browser (seeking works because the server answers `Range` by reading only the needed bytes with `tail -c`), full metadata in the player, pull one or all videos to the computer (original folder structure preserved), and a graceful fallback with a download link for formats the browser cannot play (HEVC, MKV) |
 | Files | Browse phone storage with breadcrumbs, download straight through the browser, upload / drag-and-drop push, create folders, delete, batch pull |
 | Apps | Third-party / system / all package lists; app details (version name and code, minSdk/targetSdk, ABI, splits, signing scheme, installer, UID, install and update times, APK path and size, dataDir, running state, granted permissions); launch or force-stop an app; export APK, uninstall, install a local APK with live `adb install` output |
 | Logs | Raw device logcat: six buffers (main / system / crash / events / radio / all; the kernel ring buffer needs root and is greyed out when unavailable), level filter (verbose through fatal), tag filter, client-side keyword filter, live streaming with pause/resume, auto-scroll, click a row to expand long messages, save as `.log`, clear a device buffer |
@@ -57,6 +57,8 @@ On the phone: Settings → Developer options → enable **USB debugging**, then 
 │   │   ├── info.go          # system props / battery / storage / memory / screenshot
 │   │   ├── sms.go           # content query parser, thread grouping, CSV export
 │   │   ├── media.go         # photo scan and index cache
+│   │   ├── video.go         # video index cache, MediaStore query / directory-scan fallback
+│   │   ├── video_thumb.go   # video covers via the MediaProvider thumbnail channel
 │   │   ├── fs.go            # directory listing, file tree, create/remove
 │   │   ├── apps.go          # package list, install, uninstall
 │   │   ├── apps_detail.go   # app details, launch, force-stop
@@ -109,6 +111,7 @@ On the phone: Settings → Developer options → enable **USB debugging**, then 
 | POST | `/api/media/pull` | batch pull `{paths[]\|all,bucket,dest}` → NDJSON progress stream |
 | GET | `/api/media/info` | photo details `?path=` (file attributes, dimensions, all EXIF tags, GPS location with map links) |
 | GET | `/api/media/videos` | video list `?bucket=&offset=&limit=&refresh=1` |
+| GET | `/api/media/video/cover` | video cover `?id=&path=&w=`: MediaStore thumbnail, falls back to an ffmpeg frame grab |
 | GET | `/api/media/video/stream` | video stream `?path=` or `?id=`, honours `Range` so seeking only reads the needed bytes |
 | POST | `/api/media/video/pull` | pull videos `{paths[]\|all,bucket,dest}` → NDJSON progress stream |
 | POST | `/api/media/delete` | delete photos `{paths[]}` → `{removed[],failed[]}`, restricted to image files under the scanned folders |
